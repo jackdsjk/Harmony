@@ -1,0 +1,26 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+__pycache__/
+node_modules/
+dist/
+
+# 本机备份与拍摄原片
+/留存/
+*.bundle
+*.mov
+*.mp4
+*.webm
+*.m4a
+*.wav
+!/output/Harmony-19s.wav
+
+# 旧资料只追踪本次归档的 Harmony 文件。后续文档使用 Markdown。
+/output/*.png
+/output/*.docx
+/output/pdf/*.pdf
+!/output/Harmony-MVP产品计划-v0.1.docx
+!/output/pdf/Harmony-MVP产品计划-v0.1.pdf
+!/output/pdf/Harmony-三合一产品计划.pdf
+!/output/pdf/Harmony-竞品调研与差异化判断.pdf
