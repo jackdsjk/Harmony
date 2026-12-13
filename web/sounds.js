@@ -1,17 +1,23 @@
-// v0.1 的固定合成示例。每次试听只启动一个声源，时间与进度条共用音频时钟。
+// 共享一个本机音频时钟。录音、润色版和混音由本轮持有，播放器不缓存。
 (() => {
-  const lengths = { voice: 2.4, cup: 2.4, keys: 2.4, reply: 4.8, song: 19.2 };
-  const duration = kind => lengths[kind] ?? 0;
-  const accents = [[0, 0.3, 0.9], [0, 0.6]];
-  const cache = new Map();
+  const wave = cycles => Math.sin(2 * Math.PI * cycles);
   let context, output, current;
   let position = 0, generation = 0;
 
-  function render(kind, target) {
-    const rate = 24000;
-    const buffer = context.createBuffer(1, Math.round(rate * duration(kind)), rate);
+  async function ready() {
+    if (!context) {
+      context = new (window.AudioContext || window.webkitAudioContext)();
+      output = context.createGain();
+      output.connect(context.destination);
+    }
+    if (context.state !== 'running') await context.resume();
+    return context;
+  }
+
+  function example(index, target) {
+    const rate = context.sampleRate;
+    const buffer = context.createBuffer(1, Math.round(rate * 2.4), rate);
     const track = buffer.getChannelData(0);
-    const wave = cycles => Math.sin(2 * Math.PI * cycles);
 
     function note(at, length, sample) {
       const start = Math.round(at * rate);
@@ -43,48 +49,48 @@
       });
     }
 
-    const voice = at => {
-      hum(at, 329.63, 0.25);
-      hum(at + 0.3, 392, 0.39);
-      hum(at + 0.9, 440, 0.3);
-    };
-    const cups = at => accents[1].forEach(t => cup(at + t));
-    const jingle = at => [0, 0.45, 0.75, 1.5].forEach(t => keys(at + t));
-    const question = target ? cups : voice;
-    const answer = at => accents[target].forEach(t => keys(at + t));
-
-    if (kind === "voice") voice(0);
-    if (kind === "cup") cups(0);
-    if (kind === "keys") jingle(0);
-    if (kind === "reply") {
-      question(0);
-      answer(2.4);
+    if (index === 0) {
+      hum(0, 329.63, 0.25);
+      hum(0.3, 392, 0.39);
+      hum(0.9, 440, 0.3);
+    } else if (index === 1) {
+      [0, 0.6].forEach(cup);
+    } else {
+      (target ? [0, 0.6] : [0, 0.3, 0.9]).forEach(keys);
     }
-    if (kind === "song") {
-      voice(0);
-      cups(2.4);
-      jingle(4.8);
-      voice(7.2);
-      accents[0].forEach(t => cup(8.4 + t));
-      question(9.6);
-      answer(12);
-
-      // 最后两小节才进入伴奏。收尾前空一拍，三声一起落在第八小节末拍。
-      question(14.4);
-      answer(15.6);
-      cups(16.8);
-      [14.4, 15.6, 16.8, 18.6].forEach((at, i) => {
-        const root = [220, 174.61, 196, 261.63][i];
-        note(at, 1.1, t => 0.095 * Math.exp(-3 * t)
-          * (wave(root * t) + wave(root * 1.5 * t) + wave(root * 0.5 * t)));
-        note(at, 0.26, t => 0.22 * Math.exp(-14 * t) * wave(65 * t + 1 - Math.exp(-75 * t)));
-      });
-      hum(18.6, 523.25, 0.53);
-      cup(18.6);
-      keys(18.6);
-    }
-    for (let i = 0; i < track.length; i++) track[i] = 0.9 * Math.tanh(track[i]);
     return buffer;
+  }
+
+  // 每句留六拍，容纳完整的三秒录音与尾音。随后重放被选中的人和第三位的回答。
+  function arrange(clips, target) {
+    const rate = context.sampleRate;
+    const result = context.createBuffer(1, Math.round(rate * 19.2), rate);
+    const mix = result.getChannelData(0);
+    const order = [0, 1, 2, target, 2];
+    order.forEach((index, slot) => {
+      const src = clips[index].getChannelData(0);
+      const at = Math.round(slot * 3.6 * rate);
+      let peak = 0.001;
+      for (const value of src) peak = Math.max(peak, Math.abs(value));
+      const level = Math.min(3, 0.76 / peak);
+      for (let i = 0; i < src.length; i++) {
+        mix[at + i] += src[i] * level * Math.min(1, i / 80, (src.length - i) / 240);
+      }
+    });
+    // 轻鼓和低音只衬托节拍，不将示例中的人物声音混入真人录音。
+    for (let beat = 0; beat < 32; beat++) {
+      const start = Math.round(beat * 0.6 * rate);
+      const root = [130.81, 110, 98, 130.81][Math.floor(beat / 4) % 4];
+      for (let i = 0; i < rate * .56; i++) {
+        const t = i / rate;
+        const kick = .17 * Math.exp(-17 * t) * wave(59 * t + 1 - Math.exp(-62 * t));
+        const pluck = .07 * Math.exp(-6 * t) * (wave(root * t) + .5 * wave(1.5 * root * t));
+        const tick = .045 * Math.exp(-49 * t) * (wave(1090 * t) + wave(1672 * t));
+        mix[start + i] += (beat % 2 ? tick : kick + pluck) * Math.min(1, t * 800, (.56 - t) * 50);
+      }
+    }
+    for (let i = 0; i < mix.length; i++) mix[i] = Math.tanh(mix[i]);
+    return result;
   }
 
   function time() {
@@ -115,26 +121,14 @@
     current = null;
   }
 
-  async function play(kind, target = 0, offset = 0) {
-    if (!Object.hasOwn(lengths, kind) || ![0, 1].includes(target) || !Number.isFinite(offset)) {
-      throw new RangeError("无效的示例或播放位置");
-    }
+  async function play(buffer, offset = 0) {
     stop();
     const request = generation;
-    if (!context) {
-      context = new (window.AudioContext || window.webkitAudioContext)();
-      output = context.createGain();
-      output.connect(context.destination);
-    }
-    if (context.state !== "running") await context.resume();
+    await ready();
     if (request !== generation) return;
-
-    position = Math.max(0, Math.min(offset, duration(kind)));
-    if (position === duration(kind)) return;
-    const key = kind === "reply" || kind === "song" ? kind + target : kind;
-    if (!cache.has(key)) cache.set(key, render(kind, target));
+    position = offset >= buffer.duration ? 0 : Math.max(0, offset);
     const source = context.createBufferSource();
-    source.buffer = cache.get(key);
+    source.buffer = buffer;
     const level = context.createGain();
     source.connect(level).connect(output);
     source.onended = () => {
@@ -152,5 +146,5 @@
     current = { source, level, start: now - position };
   }
 
-  window.HarmonySound = { play, stop, time, duration, peaks };
+  window.HarmonySound = { ready, example, arrange, play, stop, time, peaks };
 })();

@@ -8,10 +8,15 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%23b5ef60'/%3E%3Cpath d='M8 14v5m5-11v15m6-12v13m5-12v6' stroke='%23171715' stroke-width='3.6' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
   <script defer src="sounds.js"></script>
+  <script defer src="microphone.js"></script>
+  <script defer src="timbre.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="finish" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" fill="currentColor" stroke="none" rx="3"/></symbol>
+    <symbol id="music" viewBox="0 0 24 24"><path d="M10 17V5l10-2v12M10 9l10-2"/><ellipse cx="7" cy="18" rx="3" ry="2.5" fill="currentColor"/><ellipse cx="17" cy="16" rx="3" ry="2.5" fill="currentColor"/></symbol>
+    <symbol id="shine" viewBox="0 0 24 24"><path d="M10 3Q9 12 2 13Q9 14 10 22Q12 14 18 13Q11 12 10 3ZM19 2v6m-3-3h6"/></symbol>
     <symbol id="mic" viewBox="0 0 24 24"><rect x="8.4" y="2" width="7.2" height="13" rx="3.6" fill="currentColor" stroke="none"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6"/></symbol>
     <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 4.9Q6 2.5 8.2 3.7L21 10.8q2 1.2 0 2.4L8.2 20.3Q6 21.5 6 19.1Z"/></symbol>
     <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4.5" d="M8 5v14m8-14v14"/></symbol>
@@ -136,7 +141,7 @@
     </div>
     <div id="panel"></div>
   </main>
-  <footer><svg class="icon" aria-hidden="true"><use href="#headset"/></svg>示例模式 · 使用预设声音，不开启麦克风</footer>
+  <footer><svg class="icon" aria-hidden="true"><use href="#headset"/></svg><span id="privacy">录音只在本机处理，清空或刷新即删除</span></footer>
   <div id="feedback" role="status"></div>
   <dialog id="modal" aria-labelledby="modal-title"></dialog>
 </body>
