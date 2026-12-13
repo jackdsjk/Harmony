@@ -1,6 +1,6 @@
 # Harmony 版本记录
 
-每个版本用同名 Git 标签标记，可从本机备份独立取回。[查看恢复方法](.workbench/doc/版本留存.md)。
+每个版本都有独立提交和同名 Git 标签，可从 [GitHub 版本列表](https://github.com/jackdsjk/Harmony/tags) 或本机备份取回。[查看恢复方法](.workbench/doc/版本留存.md)。
 
 ## 版本时间线
 
