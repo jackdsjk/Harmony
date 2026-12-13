@@ -35,7 +35,10 @@
       if (signal.aborted || document.hidden) throw error('AbortError');
       const microphone = stream.getAudioTracks()[0];
       if (!microphone || microphone.readyState !== 'live') throw error('NotReadableError');
-      const recorder = new MediaRecorder(stream);
+      // 部分 WebKit 能写 MP4，但随后的 decodeAudioData 读不回该片段。
+      const mimeType = 'audio/webm;codecs=opus';
+      const options = MediaRecorder.isTypeSupported?.(mimeType) ? { mimeType } : {};
+      const recorder = new MediaRecorder(stream, options);
       input = context.createMediaStreamSource(stream);
       const meter = context.createAnalyser();
       meter.fftSize = 1024;
@@ -48,9 +51,9 @@
           closing = true;
           clearTimeout(timer);
           if (reason) reject(error(reason));
-          else onFinish();
           if (recorder.state !== 'inactive') recorder.stop();
           release();
+          if (!reason) onFinish();
         }
         cancel = () => finish('AbortError');
         signal.addEventListener('abort', cancel, { once: true });
@@ -62,7 +65,7 @@
         recorder.onstop = () => {
           if (!closing) reject(error('NotReadableError'));
           else if (!parts.length) reject(error('TooShort'));
-          else resolve(new Blob(parts, { type: recorder.mimeType }));
+          else resolve(new Blob(parts, { type: parts[0].type || recorder.mimeType }));
         };
         recorder.start();
         timer = setTimeout(finish, limit * 1000);
