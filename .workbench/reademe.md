@@ -1,5 +1,6 @@
 # Harmony 项目导航
 
+- [MVP 必验项 · 云端音乐生成](../output/Harmony-MVP产品计划-云端音乐生成.md)
 - [版本时间线](../README.md)
 - [网页运行与验证](doc/网页验证.md)
 - [历史问题](doc/known-pitfalls.md)
