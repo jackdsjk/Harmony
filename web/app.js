@@ -18,12 +18,10 @@
   const secondary = (kind, label) =>
     `<button class="secondary" data-action="listen" data-kind="${kind}">${icon('play')}${label}</button>`;
   const heading = (title, text) => `<h1 tabindex="-1">${title}</h1><p class="description">${text}</p>`;
-  const wave = Array.from({ length: 57 }, (_, i) =>
-    `<i style="height:${Math.round(12 + 77 * Math.abs(Math.cos(0.41*i) * Math.sin(1.73*i)))}%"></i>`).join('');
   const progress = (kind, label) => `
     <div class="player">
       <button class="toggle" data-action="listen" data-kind="${kind}" aria-label="播放${label}">${icon('play')}</button>
-      <div class="wave" aria-hidden="true">${wave}</div>
+      <div class="wave" aria-hidden="true"></div>
       <time>${audio.duration(kind).toFixed(1)} 秒</time>
     </div>`;
 
@@ -59,8 +57,8 @@
       panel.innerHTML = heading(...prompts[person]) + (person === 2 ? choices() : '') +
         `<div class="actions">${primary('record', 'mic', '录一声')}${extras}</div>`;
     } else if (screen === 'preview') {
-      const description = ['第一声有了！把手机传给第二位。', '接得漂亮！把手机传给第三位。', '三个人到齐了，听听你们的合奏。'][person];
-      panel.innerHTML = heading(['哼唱，入列！', '杯声，入列！', '钥匙，入列！'][person], description) +
+      const description = ['听完这段哼唱，把手机传给第二位。', '两声杯响，换第三位来接。', '钥匙接上了' + names[target] + '，来听完整合奏。'][person];
+      panel.innerHTML = heading(['第一声有了！', '接得漂亮！', '三人到齐啦！'][person], description) +
         progress(clips[person], names[person]) +
         `<div class="actions">${primary('next', person === 2 ? 'play' : 'arrow', person === 2 ? '一起听' : '传给朋友')}
         <button class="secondary" data-action="back">${icon('back')}${person === 2 ? '重新选人' : '重新录'}</button></div>`;
@@ -92,7 +90,8 @@
     if (!meter) return;
     const length = audio.duration(kind);
     meter.style.setProperty('--filled', (100 * t / length) + '%');
-    meter.querySelector('time').textContent = ((t > 0 && t < length) ? length - t : length).toFixed(1) + ' 秒';
+    const label = ((t > 0 && t < length) ? length - t : length).toFixed(1) + ' 秒';
+    if (meter.querySelector('time').textContent !== label) meter.querySelector('time').textContent = label;
   }
 
   function playbackButtons() {
@@ -138,6 +137,14 @@
     playbackButtons();
     try {
       await audio.play(kind, target, offset);
+      if (ticket !== run) return;
+      const wave = panel.querySelector('.wave');
+      if (wave) {
+        const peaks = audio.peaks(57);
+        const max = Math.max(.001, ...peaks);
+        wave.innerHTML = peaks.map(value =>
+          `<i style="height:${Math.round(6 + 90 * Math.sqrt(value / max))}%"></i>`).join('');
+      }
     } catch {
       if (ticket === run) {
         stop();

@@ -64,7 +64,7 @@ main {
 }
 #steps, dialog ol { list-style: none; margin: 0; padding: 0; }
 #steps { display: flex; align-items: center; align-self: end; margin-bottom: 32px; }
-#steps li { display: flex; align-items: center; color: #787970; font-size: 15px; font-weight: 600; white-space: nowrap; }
+#steps li { display: flex; align-items: center; color: #686960; font-size: 15px; font-weight: 600; white-space: nowrap; }
 #steps li:not(:last-child)::after {
   content: "";
   width: clamp(26px, 3.2vw, 52px);
@@ -98,6 +98,7 @@ li:nth-child(3) { --who: var(--coral); }
 #singer2 { animation-delay: -2s; }
 .decor { animation: sway 4.2s ease-in-out infinite; transform-origin: center; }
 .performer.live { animation: sing .6s ease-in-out infinite; }
+.sounding .performer:not(.live) { filter: contrast(.67) brightness(1.17) saturate(.8); }
 .sounding .decor { animation-duration: 1.2s; }
 @keyframes bob { 50% { transform: translateY(-6px) rotate(1deg); } }
 @keyframes sway { 50% { transform: translateY(-5px) rotate(-2deg); } }
@@ -145,7 +146,7 @@ h1 span::after {
 .toggle { border: 2px solid; height: 48px; width: 48px; background: var(--accent); }
 .wave { display: flex; align-items: center; flex: 1; justify-content: space-between; height: 56px; }
 .wave i { width: 1.03%; border-radius: 6px; background: currentColor; }
-.wave { color: var(--ink); mask-image: linear-gradient(to right, black var(--filled,0%), #0004 var(--filled,0%)); }
+.wave { color: var(--ink); mask-image: linear-gradient(to right, black var(--filled,0%), #0006 var(--filled,0%)); }
 time { min-width: 58px; font-variant-numeric: tabular-nums; font-weight: 600; font-size: 15px; text-align: right; }
 footer { justify-content: center; gap: 7px; font-size: 14px; color: var(--muted); }
 #feedback:not(:empty) { position: fixed; left: 50%; transform: translateX(-50%); bottom: 70px; background: var(--ink); color: white; border-radius: 18px; padding: 16px; width: min(360px,90%); text-align: center; }
@@ -229,6 +230,5 @@ dialog .primary { margin-top: 22px; width: 100%; height: 56px; font-size: 18px; 
 }
 @media (prefers-reduced-motion: reduce) {
   .performer, .decor, .performer.live { animation: none; }
-  .sounding .performer:not(.live) { opacity: .55; }
   button { transition: none; }
 }

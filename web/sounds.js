@@ -91,6 +91,20 @@
     return current ? Math.min(current.source.buffer.duration, context.currentTime - current.start) : position;
   }
 
+  // 用正在播放的示例生成等时宽的峰值，静音处留白。
+  function peaks(count) {
+    const samples = current?.source.buffer.getChannelData(0);
+    if (!samples) return [];
+    const width = samples.length / count;
+    return Array.from({ length: count }, (_, i) => {
+      let peak = 0;
+      for (let j = Math.floor(i * width); j < Math.floor((i + 1) * width); j++) {
+        peak = Math.max(peak, Math.abs(samples[j]));
+      }
+      return peak;
+    });
+  }
+
   function stop() {
     generation++;
     if (!current) return;
@@ -138,5 +152,5 @@
     current = { source, level, start: now - position };
   }
 
-  window.HarmonySound = { play, stop, time, duration };
+  window.HarmonySound = { play, stop, time, duration, peaks };
 })();
