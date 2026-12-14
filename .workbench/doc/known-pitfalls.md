@@ -1,4 +1,12 @@
-# Harmony 拍摄排查
+# Harmony 常见问题
+
+## 浏览器测试被内容安全策略拦截
+
+同源服务仅允许本站脚本。Playwright 的 `wait_for_function` 可能因执行字符串表达式触发 `unsafe-eval` 错误。等待页面状态时用 `wait_for_selector` 或直接读取已完成的状态。用 Chrome 和 WebKit 分别验证迟到响应，保留服务端的内容安全策略。
+
+## 合奏播放结束和高亮
+
+音源自然结束时从当前 AudioBuffer 读取时长。插画中的角色按绘制顺序排列，须用角色 ID 映射声部。运行 `tools/check_web.py` 验证整曲、末拍齐收和重播，不靠短暂播放判断。
 
 ## 竖屏下缘被截断
 

@@ -130,5 +130,5 @@
     return output;
   }
 
-  window.HarmonyTimbre = { polish, instrument };
+  window.HarmonyTimbre = { polish, instrument, strikes, pitchAt };
 })();

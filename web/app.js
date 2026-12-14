@@ -1,15 +1,18 @@
 (() => {
   const audio = window.HarmonySound;
   const mic = window.HarmonyMic;
+  const cloud = window.HarmonyCloud;
+  const score = window.HarmonyScore;
+  const file = document.querySelector('#file');
   const panel = document.querySelector('#panel');
   const steps = document.querySelector('#steps');
   const modal = document.querySelector('#modal');
   const feedback = document.querySelector('#feedback');
-  const singers = [...document.querySelectorAll('.performer')];
   const names = ['第一位', '第二位', '第三位'];
+  const singers = names.map((_, i) => document.querySelector('#singer' + i));
   const styles = { raw: '原声', polish: '人声润色', instrument: '八音盒' };
   const tips = {
-    raw: '听听刚才的声音，点下方切换效果。',
+    raw: '原声仅供对照，选一种风格再继续。',
     polish: '保留你的音色，让音量更均匀。',
     instrument: '把刚才的音高和节奏变成琴音。'
   };
@@ -25,6 +28,9 @@
 
   const takes = [];
   let person = 0, target = 0, demo = false;
+  let configured = false, local = false, request, audition, track;
+  let sent = false;
+  const online = () => configured && !local && !demo;
   let screen, song, capture, previousFocus;
   let playing = false, position = 0, frame, run = 0;
 
@@ -34,19 +40,20 @@
   }
 
   function currentAudio() {
-    if (screen === 'result') return song;
-    return clip(screen === 'invite' ? target : person);
+    if (screen === 'result') return track;
+    if (audition) return audition;
+    return clip(screen === 'invite' ? (person === 1 ? 0 : target) : person);
   }
 
   function saveTake(raw, style = 'polish') {
-    takes[person] = { raw, style };
+    takes[person] = { raw, style, consent: false, hits: score.analyze(raw) };
     song = null;
   }
 
   function renderInvite() {
-    const selected = takes[2] && person === 2;
+    const selected = takes[2]?.confirmed && person === 2;
     const prompts = [
-      ['一人一声，<br><span>凑首歌吧！</span>', '哼上 3 秒，听听你的声音变成八音盒。'],
+      ['一人一声，<br><span>凑首歌吧！</span>', online() ? '哼一句，敲一下。让 AI 用你们的声音谱曲。' : '哼一句，敲一下。三个人传一圈就能听合奏。'],
       ['接上这一句！', demo ? '用两声杯响回应第一位。' : '敲两下杯子，或哼一小段来回应朋友。'],
       ['你想接谁？', selected ? '点选另一位，保留第三段声音重新合奏。' : '点选一段试听，再录下你的回答。']
     ];
@@ -54,12 +61,16 @@
       <button data-action="target" data-id="${id}" aria-pressed="${target === id}">
         ${icon('play')}${names[id]} · ${styles[takes[id].style]}
       </button>`).join('')}</div>`;
-    const primary = selected ? button('next', 'play', '再听合奏') :
-      demo ? button('record', 'play', person === 1 ? '用敲杯示例' : '用钥匙示例') : button('record', 'mic', '录一声');
-    const extra = person === 0 ? secondary('demo', 'play', '用示例试玩') :
+    const primary = selected ? (online() ? button('next', 'shine', '重新生成') : button('next', 'play', '再听合奏')) :
+      demo ? button('record', 'play', ['用哼唱示例', '用敲杯示例', '用钥匙示例'][person]) : button('record', 'mic', '录一声');
+    const extra = person === 0 ? (takes.length ? '' : secondary('demo', 'play', '用示例试玩')) :
       person === 1 ? secondary('listen', 'play', '再听第一位') :
       selected ? secondary('edit', 'back', '调整第三段') : '';
-    return heading(...prompts[person]) + choices + `<div class="actions">${primary}${extra}</div>`;
+    const upload = selected ? '<button class="link" data-action="audition">试听问答</button>' : demo ? '' :
+      '<button class="link" data-action="file">选取音频 · 前 3 秒</button>';
+    const mode = person || demo || takes.length ? '' : `<button class="mode" data-action="mode">${icon(online() ? 'shine' : 'headset')}${online() ? 'AI 作曲' : '本机试玩'} · ${configured ? '切换' : '如何启用 AI'}</button>`;
+    return mode + heading(...prompts[person]) + choices +
+      `<div class="actions">${primary}<div class="extras">${extra}${upload}</div></div>`;
   }
 
   function renderPreview() {
@@ -69,12 +80,16 @@
        ${icon(['mic', 'shine', 'music'][i])}${name}</button>`).join('');
     return heading(['第一声有了！', '接得漂亮！', '三人到齐啦！'][person], tips[selected]) +
       `<div class="styles" role="group" aria-label="声音风格">${controls}</div>` + player() +
-      `<div class="actions">${person === 2 ? button('next', 'play', '一起听') : button('next', 'arrow', '传给朋友')}
-       ${secondary('discard', 'again', demo ? '再试一次' : '删除并重录')}</div>`;
+      `<div class="actions">${person === 2 ? (online() ? button('next', 'shine', '生成合奏') : button('next', 'play', '一起听')) : button('next', 'arrow', '传给朋友')}
+       <div class="extras">${secondary('discard', 'again', demo ? '再试一次' : '删除并重录')}
+         <button class="link" data-action="audition">${person ? '试听问答' : '试听两小节'}</button>
+       </div></div>`;
   }
 
   function show(next, content, focus = true) {
     stop();
+    audition = null;
+    track = null;
     screen = next;
     document.body.dataset.screen = next;
     document.body.dataset.person = person;
@@ -83,36 +98,78 @@
       `<li class="${i < stage ? 'done' : ''}" ${stage === i ? 'aria-current="step"' : ''}>
          <b>${i < stage ? icon('check') : i + 1}</b>${label}</li>`).join('');
     document.querySelector('nav').hidden = !!capture;
-    document.querySelector('[data-action="reset"]').hidden = !takes.length && next === 'invite';
-    document.querySelector('#privacy').textContent = demo ? '示例模式 · 使用合成声音，不开启麦克风' :
-      window.__harmonyFixture ? '合成测试输入 · 未使用真实麦克风' : '录音只在本机处理，清空或刷新即删除';
+    document.querySelector('[data-action="reset"]').hidden = !takes.some(Boolean) && next === 'invite';
+    document.querySelector('#privacy').textContent = demo ? '合成示例 · 不使用麦克风或云端 AI' :
+      !online() ? (sent ? '已切换本机音效 · 不再发送本轮录音' : '本机音效 · 不上传，清空或刷新即删除') :
+      next === 'result' ? 'Gemini 作曲 · 本机演奏' :
+      next === 'preview' ? '本机试听 · 三人同意后才发送至 Gemini' : 'AI 作曲 · 仅限成人，三人同意后发送录音';
     if (screen === 'invite') content = renderInvite();
     if (screen === 'preview') content = renderPreview();
     if (screen === 'result') {
-      song = audio.arrange(takes.map((_, i) => clip(i)), target);
-      content = heading('三声合拍！', `第三位回应了${names[target]} · 19.2 秒合奏`) + player() +
-        `<div class="actions">${button('restart', 'again', '再玩一轮')}${secondary('change', 'back', '换个人接')}</div>`;
+      if (!online()) song = score.local(takes, target);
+      track = song.mix;
+      const tracks = `<div class="tracks" role="group" aria-label="声部对照">
+          <button data-action="mix" aria-pressed="true">合奏</button>
+          ${names.map((name, i) => `<div class="part">
+            <button data-action="solo" data-id="${i}" aria-pressed="false" aria-label="独听${name}">${name}</button>
+            <button data-action="mute" data-id="${i}" aria-pressed="false" aria-label="静音${name}">静音</button>
+          </div>`).join('')}
+        </div>`;
+      content = heading('三声合拍！', `第三位回应了${names[target]} · 19.2 秒合奏`) +
+        '<div class="now"><span class="playing-part"></span><button data-action="blind" aria-pressed="false">隐藏提示</button></div>' + player() + tracks +
+        `<div class="actions">${button('restart', 'again', '再玩一轮')}<div class="extras">${secondary('change', 'back', '换个人接')}
+          <button class="link" data-action="restyle">换个风格</button></div></div>`;
     }
     panel.innerHTML = content;
+    if (next === 'preview') previewControls();
+    if (next === 'result') paintPlayer(0);
+    else delete document.body.dataset.blind;
     if (focus) panel.querySelector('h1').focus({ preventScroll: true });
   }
 
-  // 选中哪种音色，就把哪一份声音带进合奏。原声始终独立保留。
+  // 风格按钮仅作本机试听。原声只供对照，不能带进合奏。
   function selectStyle(style) {
     const take = takes[person];
     stop();
+    audition = null;
     take.style = style;
+    take.confirmed = false;
+    take.consent = false;
+    previewControls();
     song = null;
     panel.querySelectorAll('[data-style]').forEach(b => b.setAttribute('aria-pressed', b.dataset.style === style));
     panel.querySelector('.description').textContent = tips[style];
     listen();
   }
 
+  function previewControls() {
+    for (const button of panel.querySelectorAll('[data-action="next"],[data-action="audition"]')) {
+      button.disabled = takes[person].style === 'raw';
+    }
+  }
+
+  function auditionPair() {
+    stop();
+    audition = score.preview(takes, target, person);
+    panel.querySelector('.description').textContent = person ?
+      `本机预览 · ${names[person]}回应${names[person === 1 ? 0 : target]}` : '本机预览 · 听听你的两小节';
+    listen();
+  }
+
   function paintPlayer(t) {
-    let active = screen === 'invite' ? target : person;
-    if (screen === 'result') active = [0, 1, 2, target, 2, 3][Math.floor(t / 3.6)];
-    for (const singer of singers) {
-      singer.classList.toggle('live', playing && (active === 3 || singer.id === 'singer' + active));
+    let active = screen === 'invite' ? (person === 1 ? 0 : target) : person;
+    if (audition) active = t < 2.4 ? (person === 2 ? target : 0) : person;
+    if (screen === 'result') {
+      const bar = Math.floor(t / 2.4);
+      active = [0, 1, 2, t < 8.4 ? 0 : 1, target, 2, 3, t < 18.6 ? -1 : 3][bar];
+      const caption = panel.querySelector('.playing-part');
+      const label = active === -1 ? '留白' : active === 3 || active === undefined ? '三人合奏' :
+        `${names[active]} · ${bar === 5 ? '回应' : styles[takes[active].style]}`;
+      if (caption.textContent !== label) caption.textContent = label;
+    }
+    for (const [i, singer] of singers.entries()) {
+      const audible = screen !== 'result' || (song.solo == null || song.solo === i) && song.muted !== i;
+      singer.classList.toggle('live', playing && audible && (active === 3 || singer.id === 'singer' + active));
     }
     const widget = panel.querySelector('.player');
     if (!widget) return;
@@ -129,10 +186,11 @@
       const choice = b.dataset.id !== undefined;
       const active = !choice || Number(b.dataset.id) === target;
       if (choice) b.setAttribute('aria-pressed', active);
-      b.querySelector('use').setAttribute('href', playing && active ? '#pause' : '#play');
+      b.querySelector('use').setAttribute('href', playing && active && !(choice && audition) ? '#pause' : '#play');
       const label = playing && active ? '暂停' : position && active ? '继续播放' : '播放';
-      const name = screen === 'preview' ? styles[takes[person].style] : screen === 'result' ? '合奏' : names[Number(b.dataset.id || 0)];
-      b.setAttribute('aria-label', label + name);
+      const name = screen === 'preview' ? styles[takes[person].style] :
+        screen === 'result' ? '合奏' : names[Number(b.dataset.id || 0)];
+      b.setAttribute('aria-label', label + (audition && !choice ? '两小节预览' : name));
     }
   }
 
@@ -190,6 +248,8 @@
     Insecure: '请用 HTTPS 或本机 localhost 打开录音。',
     Unsupported: '浏览器不支持录音，请换 Safari 或 Chrome。',
     TooShort: '声音太短，试着再多录一会儿。',
+    FileSize: '请选取 8 MB 以内的音频文件。',
+    EncodingError: '无法读取该文件，请试试 WAV 或 MP3。',
     SilentInput: '没听清，靠近麦克风再试一次。',
     TooLoud: '声音太响了，离麦克风远一点再试。'
   };
@@ -224,11 +284,13 @@
     draw();
   }
 
-  async function record(useExample = false) {
+  async function record(useExample = false, upload) {
     if (capture) return;
     const session = new AbortController();
     capture = session;
-    show('waiting', heading(useExample ? '准备示例中' : '等待麦克风', useExample ? '即将试听合成声音。' : '允许后开始录音，最多 3 秒。') +
+    const intro = upload ? ['读取音频', '只取前 3 秒，在本机试听。'] :
+      useExample ? ['准备示例中', '即将试听合成声音。'] : ['等待麦克风', '允许后开始录音，最多 3 秒。'];
+    show('waiting', heading(...intro) +
       `<div class="actions">${secondary('cancel', 'close', '取消')}</div>`);
     const { signal } = session;
     const timeout = setTimeout(() => {
@@ -240,7 +302,9 @@
     try {
       const context = await audio.ready();
       if (signal.aborted) return;
-      const raw = useExample ? audio.example(person, target) :
+      if (upload && upload.size > 8 * 1024 * 1024) throw new DOMException('FileSize', 'FileSize');
+      const raw = upload ? mic.checkTake(context, await context.decodeAudioData(await upload.arrayBuffer())) :
+        useExample ? audio.example(person) :
         await mic.record(context, signal, beginMeter, () => {
           show('waiting', heading('正在处理', '已关闭麦克风，准备试听。') +
             `<div class="actions">${secondary('cancel', 'close', '取消')}</div>`);
@@ -255,14 +319,16 @@
       if (signal.aborted) return;
       capture = null;
       show('error', heading('再试一次吧', failures[e.name] || '没能读到录音，请重新尝试。') +
-        `<div class="actions">${button('record', 'mic', '重新录制')}
-         ${person === 0 ? secondary('demo', 'play', '用示例试玩') : secondary('cancel', 'back', '返回')}</div>`);
+        `<div class="actions">${upload ? button('file', 'music', '重新选取') : button('record', 'mic', '重新录制')}
+        ${person === 0 && !takes.length && !upload ? secondary('demo', 'play', '用示例试玩') : secondary('cancel', 'back', '返回')}</div>`);
     } finally {
       clearTimeout(timeout);
     }
   }
 
   function reset() {
+    request?.abort();
+    request = null;
     capture?.abort();
     capture = null;
     stop();
@@ -270,68 +336,232 @@
     takes.length = 0;
     person = target = 0;
     demo = false;
+    sent = false;
+    file.value = '';
     if (modal.open) modal.close();
     show('invite');
   }
 
-  function openModal(restart) {
+  function dialog(title, content) {
     if (playing) stop(true);
     previousFocus = document.activeElement;
     modal.innerHTML = `
       <button class="icon-btn dismiss" data-action="dismiss" aria-label="关闭" autofocus>${icon('close')}</button>
-      <h2 id="modal-title">${restart ? '清空这一轮？' : '三个人，一部手机'}</h2>
-      ${restart ? '<p>本轮录音、处理后的声音和合奏都会删除，无法恢复。</p>' : `
-        <ol>
-          <li><b>1</b><div>哼一小段<p>点「录一声」，允许麦克风后开始。最多 3 秒，也能提前停。</p></div></li>
-          <li><b>2</b><div>挑个声音传给朋友<p>从原声、润色和八音盒里选一种。第二位听完再接一句。</p></div></li>
-          <li><b>3</b><div>选个人回应<p>第三位选好要接的人再录一段。合奏时先听三段独奏，再听两人的问答。</p></div></li>
-        </ol>
-        <p>仅使用本机音效。每位参与者请亲自点录音。右上角可清空本轮，也可以用示例试玩。</p>`}
-      ${button(restart ? 'restart' : 'dismiss', restart ? 'again' : 'check', restart ? '清空并重来' : '知道了')}`;
+      <h2 id="modal-title">${title}</h2>${content}`;
     modal.showModal();
   }
+
+  function selectMode() {
+    if (!configured) {
+      dialog('启用 AI 作曲', `<p>本机版可以先录音、试音和接力。云端服务尚未连接。</p>
+        <p>在项目根目录的 .env 中设置 GEMINI_API_KEY，运行 <code>rtk python3 tools/server.py</code>，再打开服务显示的网址。</p>
+        ${button('dismiss', 'check', '先在本机玩')}`);
+      return;
+    }
+    dialog('创作模式', `<p>AI 作曲由 Google Gemini 听取三段录音并写谱，网页按谱演奏。仅供成年人使用，每人试听后单独确认。</p>
+      <p>本机试玩使用本机音效和固定编排，录音不会离开设备。示例也只在本机播放。</p>
+      ${button('online', 'shine', 'AI 作曲')}${secondary('local', 'headset', '只在本机玩')}`);
+  }
+
+  function askConsent() {
+    const take = takes[person];
+    dialog(`${names[person]}的录音`, `
+      <p class="take-info">${take.raw.duration.toFixed(1)} 秒 · ${styles[take.style]}</p>
+      <p>三人都同意后，Harmony 会将三段录音、声音特征、风格和接话选择一起交给 Google Gemini 谱曲。本轮重试或换人生成会再次发送。</p>
+      <p>本机不存档。清空可删除本机副本，无法撤回已发送的请求。Google 为安全审查保留数据 55 天。免费服务可能用于改进模型及人工审核，请勿提交个人信息或敏感内容。</p>
+      <p><a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer">服务条款</a> · <a href="https://ai.google.dev/gemini-api/docs/usage-policies" target="_blank" rel="noopener noreferrer">数据保留</a> · <a href="https://support.google.com/policies/troubleshooter/7575787" target="_blank" rel="noopener noreferrer">向 Google 申请移除</a></p>
+      ${button('consent', 'check', person === 2 ? '已满 18 岁，同意并生成' : '已满 18 岁，同意并继续')}
+      ${secondary('local', 'headset', '本轮只在本机玩')}`);
+  }
+
+  function help() {
+    dialog('三个人，一部手机', `
+        <ol>
+          <li><b>1</b><div>随手录一声<p>可以哼一句，也可以敲一下杯子。录音最多 3 秒，选取音频只用前 3 秒。</p></div></li>
+          <li><b>2</b><div>挑个声音传给朋友<p>原声只供对照。选人声润色或八音盒，听听本机效果，传给下一位。</p></div></li>
+          <li><b>3</b><div>选个人回应<p>第三位选好要接的人再录一段。合奏时先听三段独奏，再听两人的问答。</p></div></li>
+        </ol>
+        <p>${online() ? '所有人同意后，Gemini 会根据录音作曲。' : '当前只用本机音效和固定编排。'}合奏时点名字独听，点「静音」做对照。右上角可撤回一段或清空本轮。</p>
+        ${button('dismiss', 'check', '知道了')}`);
+  }
+
+  const errors = {
+    unconfigured: '请检查本机服务的 Gemini 密钥。',
+    auth: '模型未授权，请检查服务端密钥和模型权限。',
+    unusable: '有一段声音无法辨认，请重录后再试。',
+    consent: '三位都需要确认本轮录音许可。',
+    timeout: '等得有点久，录音还在，可以再试一次。',
+    busy: '上次生成还在结束，请稍等片刻再试。',
+    rate_limit: '模型请求过多或额度不足，请稍后重试。',
+    invalid_score: '这次的乐谱不完整，请重新生成。',
+    input: '录音格式无法读取，请检查片段再试。'
+  };
+
+  async function generate() {
+    if (request) return;
+    const session = new AbortController();
+    request = session;
+    sent = true;
+    song = null;
+    show('generating', heading('正在谱曲…', `Gemini 在听三段声音，第三位将回应${names[target]}。`) +
+      `<div class="actions">${secondary('cancel', 'close', '停止等待')}</div>`);
+    const timer = setTimeout(() => session.abort(), 45000);
+    try {
+      const composition = await cloud.compose(takes, target, session.signal);
+      if (session !== request) return;
+      if (session.signal.aborted) throw Error('timeout');
+      song = score.render(takes, target, composition);
+      show('result');
+      if (!document.hidden && !modal.open) listen();
+      else paintPlayer(0);
+    } catch (error) {
+      if (request !== session) return;
+      const message = session.signal.aborted ? errors.timeout : errors[error.message];
+      show('failed', heading('这次没生成', message || '暂时连不上作曲服务，录音还在本机。') +
+        `<div class="actions">${button('retry', 'again', '重新生成')}${secondary('edit', 'back', '调整第三段')}</div>`);
+    } finally {
+      clearTimeout(timer);
+      if (session === request) request = null;
+    }
+  }
+
+  function advance() {
+    stop();
+    if (online() && !takes[person].consent) return askConsent();
+    takes[person].confirmed = true;
+    if (person < 2) {
+      person = [0, 1, 2].find(i => !takes[i]?.confirmed) ?? 2;
+      if (takes[person] && !takes[person].confirmed) {
+        show('preview');
+        paintPlayer(0);
+      } else show('invite');
+    } else if (online()) {
+      generate();
+    } else {
+      show('result');
+      listen();
+    }
+  }
+
+  function hearPart(control) {
+    const resume = playing;
+    if (resume) stop(true);
+    const { action, id } = control.dataset;
+    const toggle = control.getAttribute('aria-pressed') !== 'true';
+    song.solo = action === 'solo' && toggle ? Number(id) : null;
+    song.muted = action === 'mute' && toggle ? Number(id) : null;
+    track = song.solo != null ? song.stems[song.solo] :
+      song.muted != null ? song.mixWithout(song.muted) : song.mix;
+    for (const b of panel.querySelectorAll('.tracks button')) {
+      const active = track === song.mix ? b.dataset.action === 'mix' : b === control;
+      b.setAttribute('aria-pressed', active);
+      if (b.dataset.action === 'mute') b.textContent = active ? '恢复' : '静音';
+    }
+    panel.querySelector('.description').textContent = song.solo != null ?
+      `独听${names[id]} · ${styles[takes[id].style]}` : song.muted != null ?
+        `${names[id]}已静音 · 其余声部继续` : `第三位回应了${names[target]} · 19.2 秒合奏`;
+    if (resume) listen();
+    else paintPlayer(position);
+  }
+
+  function removeTake(id) {
+    stop();
+    request?.abort();
+    request = null;
+    if (modal.open) modal.close();
+    delete takes[id];
+    while (takes.length && !takes.at(-1)) takes.pop();
+    person = [0, 1, 2].find(i => !takes[i]);
+    song = null;
+    if (!takes.length) demo = false;
+    show('invite');
+  }
+
+  file.addEventListener('change', () => {
+    const selection = file.files[0];
+    file.value = '';
+    if (selection && (screen === 'invite' || screen === 'error')) record(false, selection);
+  });
 
   document.addEventListener('click', event => {
     const b = event.target.closest('button[data-action]');
     if (!b) return;
     switch (b.dataset.action) {
+      case 'file': file.click(); break;
+      case 'mode': selectMode(); break;
+      case 'online':
+      case 'local':
+        modal.close();
+        local = b.dataset.action === 'local';
+        if (screen === 'preview') advance();
+        else show('invite');
+        break;
       case 'demo': record(true); break;
       case 'record': record(demo); break;
-      case 'cancel': capture ? cancelCapture() : show('invite'); break;
+      case 'cancel':
+        if (request) {
+          request.abort();
+          request = null;
+          show('preview');
+          paintPlayer(0);
+        } else if (capture) cancelCapture();
+        else show('invite');
+        break;
+      case 'blind': {
+        const hide = b.getAttribute('aria-pressed') !== 'true';
+        b.setAttribute('aria-pressed', hide);
+        b.textContent = hide ? '显示提示' : '隐藏提示';
+        document.body.dataset.blind = hide;
+        break;
+      }
       case 'style': selectStyle(b.dataset.style); break;
-      case 'next':
-        stop();
-        if (person === 2) {
-          show('result');
-          listen();
-        } else {
-          person++;
-          show('invite');
-        }
+      case 'next': advance(); break;
+      case 'consent':
+        modal.close();
+        takes[person].consent = true;
+        advance();
         break;
-      case 'discard':
-        stop();
-        takes.pop();
-        song = null;
-        if (person === 0) demo = false;
-        show('invite');
+      case 'retry': generate(); break;
+      case 'audition': auditionPair(); break;
+      case 'mix':
+      case 'solo':
+      case 'mute': hearPart(b); break;
+      case 'discard': removeTake(person); break;
+      case 'remove': removeTake(Number(b.dataset.id)); break;
+      case 'change': show('invite'); song = null; break;
+      case 'restyle':
+        dialog('换谁的风格？', `<p>保留三段录音。请把设备交给本人，重新选好风格再生成。</p>
+          <div class="remove">${names.map((name, i) => `<button data-action="edit" data-id="${i}">${name}</button>`).join('')}</div>`);
         break;
-      case 'change': show('invite'); break;
-      case 'edit': show('preview'); selectStyle(takes[person].style); break;
+      case 'edit':
+        stop();
+        if (modal.open) modal.close();
+        person = Number(b.dataset.id ?? 2);
+        show('preview');
+        selectStyle(takes[person].style);
+        break;
       case 'target': {
         const id = Number(b.dataset.id);
+        if (audition) {
+          stop();
+          audition = null;
+          panel.querySelector('.description').textContent = '点选另一位，保留第三段声音重新合奏。';
+        }
         if (id !== target) {
           stop();
           target = id;
           song = null;
-          if (demo && takes[2]) saveTake(audio.example(2, target), takes[2].style);
         }
         listen();
         break;
       }
       case 'listen': listen(); break;
-      case 'reset': openModal(true); break;
-      case 'help': openModal(false); break;
+      case 'reset':
+        dialog('管理本轮声音', `<p>撤回一段会删除相关预览和合奏，保留其余录音。${sent ? '已经发出的云端请求无法撤回。' : ''}</p>
+          <div class="remove">${takes.map((t, i) => `<button data-action="remove" data-id="${i}">撤回${names[i]}</button>`).join('')}</div>
+          ${button('restart', 'again', '清空并重来')}`);
+        break;
+      case 'help': help(); break;
       case 'dismiss': modal.close(); break;
       case 'restart': reset(); break;
     }
@@ -344,5 +574,8 @@
     }
   });
   window.addEventListener('pagehide', reset);
-  show('invite', '', false);
+  cloud.configured().then(enabled => {
+    configured = enabled;
+    show('invite', '', false);
+  });
 })();

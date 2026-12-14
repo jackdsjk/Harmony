@@ -14,7 +14,7 @@
     return context;
   }
 
-  function example(index, target) {
+  function example(index) {
     const rate = context.sampleRate;
     const buffer = context.createBuffer(1, Math.round(rate * 2.4), rate);
     const track = buffer.getChannelData(0);
@@ -56,41 +56,9 @@
     } else if (index === 1) {
       [0, 0.6].forEach(cup);
     } else {
-      (target ? [0, 0.6] : [0, 0.3, 0.9]).forEach(keys);
+      keys(0.12);
     }
     return buffer;
-  }
-
-  // 每句留六拍，容纳完整的三秒录音与尾音。随后重放被选中的人和第三位的回答。
-  function arrange(clips, target) {
-    const rate = context.sampleRate;
-    const result = context.createBuffer(1, Math.round(rate * 19.2), rate);
-    const mix = result.getChannelData(0);
-    const order = [0, 1, 2, target, 2];
-    order.forEach((index, slot) => {
-      const src = clips[index].getChannelData(0);
-      const at = Math.round(slot * 3.6 * rate);
-      let peak = 0.001;
-      for (const value of src) peak = Math.max(peak, Math.abs(value));
-      const level = Math.min(3, 0.76 / peak);
-      for (let i = 0; i < src.length; i++) {
-        mix[at + i] += src[i] * level * Math.min(1, i / 80, (src.length - i) / 240);
-      }
-    });
-    // 轻鼓和低音只衬托节拍，不将示例中的人物声音混入真人录音。
-    for (let beat = 0; beat < 32; beat++) {
-      const start = Math.round(beat * 0.6 * rate);
-      const root = [130.81, 110, 98, 130.81][Math.floor(beat / 4) % 4];
-      for (let i = 0; i < rate * .56; i++) {
-        const t = i / rate;
-        const kick = .17 * Math.exp(-17 * t) * wave(59 * t + 1 - Math.exp(-62 * t));
-        const pluck = .07 * Math.exp(-6 * t) * (wave(root * t) + .5 * wave(1.5 * root * t));
-        const tick = .045 * Math.exp(-49 * t) * (wave(1090 * t) + wave(1672 * t));
-        mix[start + i] += (beat % 2 ? tick : kick + pluck) * Math.min(1, t * 800, (.56 - t) * 50);
-      }
-    }
-    for (let i = 0; i < mix.length; i++) mix[i] = Math.tanh(mix[i]);
-    return result;
   }
 
   function time() {
@@ -135,7 +103,7 @@
       source.disconnect();
       level.disconnect();
       if (current?.source === source) {
-        position = duration(kind);
+        position = buffer.duration;
         current = null;
       }
     };
@@ -146,5 +114,5 @@
     current = { source, level, start: now - position };
   }
 
-  window.HarmonySound = { ready, example, arrange, play, stop, time, peaks };
+  window.HarmonySound = { ready, example, play, stop, time, peaks };
 })();

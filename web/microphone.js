@@ -5,7 +5,7 @@
 
   function checkTake(context, decoded) {
     const length = Math.min(decoded.length, limit * decoded.sampleRate);
-    if (length < decoded.sampleRate * .18) throw error('TooShort');
+    if (length < decoded.sampleRate * .01) throw error('TooShort');
     const mono = context.createBuffer(1, length, decoded.sampleRate);
     const data = mono.getChannelData(0);
     for (let c = 0; c < decoded.numberOfChannels; c++) {
@@ -82,5 +82,5 @@
     }
   }
 
-  window.HarmonyMic = { record, limit };
+  window.HarmonyMic = { record, checkTake, limit };
 })();

@@ -271,3 +271,59 @@ body[data-screen="recording"] .primary .icon { color: var(--coral); }
   .performer, .decor, .performer.live { animation: none; }
   button { transition: none; }
 }
+
+.mode {
+  margin-bottom: 16px; padding: 8px 14px; gap: 7px;
+  border: 1.5px solid var(--ink); font-size: 14px;
+  background: var(--accent);
+}
+.extras { display: flex; align-items: center; justify-content: center; gap: 12px; }
+.link { font-size: 14px; padding: 0; min-height: 44px; color: var(--muted); text-decoration: underline; text-underline-offset: 4px; }
+button:disabled { cursor: default; opacity: .48; box-shadow: none; transform: none; }
+dialog { max-height: 92svh; }
+dialog a { color: #50339b; }
+dialog p + p { margin-top: 11px; }
+dialog .take-info { color: var(--ink); font-weight: 700; }
+dialog .secondary { width: 100%; margin-top: 10px; }
+dialog .primary { padding-inline: 8px; font-size: clamp(15px, 4vw, 18px); gap: 6px; }
+dialog .primary .icon { width: 21px; }
+dialog code { overflow-wrap: anywhere; }
+.tracks, .remove { max-width: 405px; display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+.remove button { font-size: 14px; flex: 1; background: #ebe9de; padding: 0 3px; min-height: 44px; }
+.part { flex: 1; display: grid; border-radius: 18px; background: #ebe9de; }
+.tracks button { min-height: 40px; font-size: 14px; padding: 0 6px; }
+.tracks [data-action="mix"] { flex: 1; border: 1.5px solid var(--ink); }
+.tracks [data-action="mix"][aria-pressed="true"] { background: var(--ink); color: white; }
+.tracks [data-action="mute"] { color: #656455; font-size: 13px; }
+.tracks [data-action="mute"][aria-pressed="true"] { color: var(--ink); }
+.now { font-size: 14px; margin: 10px 0 0; font-weight: 600; display: flex; align-items: center; justify-content: space-between; max-width: 405px; }
+.now button { font-size: inherit; min-height: 34px; text-decoration: underline; text-underline-offset: 4px; }
+body[data-blind="true"] :is(.playing-part, .description, .tracks) { visibility: hidden; }
+body[data-blind="true"] .performer { animation: none; filter: none; }
+body[data-blind="true"] .wave { visibility: hidden; }
+.now + .player { margin-top: 8px; }
+.tracks [data-id="0"][aria-pressed="true"] { background: var(--lime); }
+.tracks [data-id="1"][aria-pressed="true"] { background: var(--lilac); }
+.tracks [data-id="2"][aria-pressed="true"] { background: var(--coral); }
+@media (max-width: 860px), (max-aspect-ratio: 4/5) {
+  .mode { font-size: 13px; padding: 7px 12px; margin-bottom: 11px; }
+  body[data-screen="result"] .art { width: min(90%, 30svh); }
+  .tracks, .now { margin-inline: auto; max-width: 360px; }
+  .extras { gap: 16px; }
+}
+@media (max-width: 360px), (max-width: 860px) and (max-height: 740px) {
+  .mode { margin-bottom: 7px; padding-block: 5px; }
+  .extras { gap: 10px; }
+  .link { font-size: 12px; }
+  .extras .secondary { font-size: 14px; padding-inline: 0; gap: 5px; }
+  body[data-screen="invite"][data-person="0"] .art { width: min(84%, 28svh); }
+  body[data-screen="result"] .art { width: min(82%, 15svh); }
+  body[data-screen="result"] main { gap: 7px; }
+  .tracks { gap: 5px; margin-top: 6px; }
+  .now { margin-top: 5px; font-size: 12px; }
+  .now button { min-height: 24px; }
+  .now + .player { margin-top: 4px; }
+  .tracks button { font-size: 13px; min-height: 34px; }
+  dialog { padding: 22px 17px; }
+  dialog h2 { font-size: 21px; margin-bottom: 12px; }
+}

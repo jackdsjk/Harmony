@@ -10,6 +10,8 @@
   <script defer src="sounds.js"></script>
   <script defer src="microphone.js"></script>
   <script defer src="timbre.js"></script>
+  <script defer src="score.js"></script>
+  <script defer src="cloud.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -141,7 +143,8 @@
     </div>
     <div id="panel"></div>
   </main>
-  <footer><svg class="icon" aria-hidden="true"><use href="#headset"/></svg><span id="privacy">录音只在本机处理，清空或刷新即删除</span></footer>
+  <input id="file" type="file" accept="audio/*" hidden>
+  <footer><svg class="icon" aria-hidden="true"><use href="#headset"/></svg><span id="privacy">正在检查创作模式…</span></footer>
   <div id="feedback" role="status"></div>
   <dialog id="modal" aria-labelledby="modal-title"></dialog>
 </body>
