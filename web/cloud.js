@@ -49,7 +49,9 @@
   }
 
   async function compose(takes, target, signal) {
-    if (takes.length !== 3 || !takes.every(t => t.consent && t.style !== 'raw')) throw Error('consent');
+    if (takes.length !== 3 || ![0, 1, 2].every(i => takes[i]?.consent && takes[i].style !== 'raw')) {
+      throw Error('consent');
+    }
     const clips = await Promise.all(takes.map(async take => ({
       style: take.style, consent: take.consent, hits: take.hits, audio: await encode(take.raw)
     })));

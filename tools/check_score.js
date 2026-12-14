@@ -120,4 +120,31 @@ const changed = render(takes, 0, score);
 assert.notDeepEqual(segment(first.stems[0], 0), segment(changed.stems[0], 0));
 assert.notDeepEqual(segment(first.mix, 2.4), segment(changed.mix, 2.4));
 assert.deepEqual(segment(first.stems[1], 2.4), segment(changed.stems[1], 2.4));
-console.log('音头检测、换录音、风格、选人、乐谱、和声、声部时序、单轨静音、本机合奏与预览检查通过');
+
+// 只替换语音首音或尾音，检查其影响只出现在原来的位置。重复 source 也不重播字词。
+const speechScore = structuredClone(score);
+speechScore.parts[2] = { ...speechScore.parts[0], kind: 'speech',
+  notes: speechScore.parts[0].notes.map(n => ({ ...n, source: 0 })) };
+const speak = (a, b) => {
+  const raw = tone([.1], a);
+  const end = tone([2.4], b);
+  for (let i = 0; i < raw.length; i++) raw.samples[i] += end.samples[i];
+  return render([takes[0], takes[1], take(raw, 'polish')], 0, speechScore).stems[2];
+};
+const voice = speak(300, 530), startChange = speak(370, 530), endChange = speak(300, 630);
+for (const start of [4.8, 12, 14.4]) {
+  const delta = (sound, time) => {
+    const a = segment(voice, start + time), b = segment(sound, start + time);
+    return a.reduce((peak, x, i) => Math.max(peak, Math.abs(x - b[i])), 0);
+  };
+  assert.ok(delta(startChange, 0) > .1);
+  assert.ok(delta(startChange, 1.2) < .001);
+  assert.ok(delta(endChange, 2) > .1);
+}
+assert.deepEqual(segment(voice, 18.6), segment(endChange, 18.6));
+assert.ok(audible(voice, 18.6));
+// 单击有延伸，两次敲击保留原重音数量。合奏中的个人声部不含伴奏。
+const peak = (stem, time) => segment(stem, time).reduce((p, x) => Math.max(p, Math.abs(x)), 0);
+assert.ok(peak(sample.stems[2], 4.8 + 1.2) > 2 * peak(sample.stems[2], 4.8 + 1.1));
+assert.ok(peak(sample.stems[1], 2.4 + 1.2) < peak(sample.stems[1], 2.4 + 1.1));
+console.log('音头检测、换录音、风格、选人、乐谱、和声、声部时序、单轨静音、本机合奏与预览、语音首尾检查通过');

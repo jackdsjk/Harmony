@@ -24,12 +24,14 @@
   const meter = () => '<div class="wave" aria-hidden="true">' + '<i></i>'.repeat(57) + '</div>';
   const player = () => `<div class="player">
     <button class="toggle" data-action="listen" aria-label="播放">${icon('play')}</button>
-    ${meter()}<time></time></div>`;
+    <div class="timeline">${meter()}${screen === 'result' ?
+      '<input type="range" aria-label="合奏播放位置" min="0" max="19.2" step="0.1" value="0">' : ''}</div><time></time></div>`;
 
   const takes = [];
   let person = 0, target = 0, demo = false;
   let configured = false, local = false, request, audition, track;
   let sent = false;
+  let selection, comparison;
   const online = () => configured && !local && !demo;
   let screen, song, capture, previousFocus;
   let playing = false, position = 0, frame, run = 0;
@@ -40,6 +42,7 @@
   }
 
   function currentAudio() {
+    if (screen === 'trim') return selection.clip;
     if (screen === 'result') return track;
     if (audition) return audition;
     return clip(screen === 'invite' ? (person === 1 ? 0 : target) : person);
@@ -67,7 +70,7 @@
       person === 1 ? secondary('listen', 'play', '再听第一位') :
       selected ? secondary('edit', 'back', '调整第三段') : '';
     const upload = selected ? '<button class="link" data-action="audition">试听问答</button>' : demo ? '' :
-      '<button class="link" data-action="file">选取音频 · 前 3 秒</button>';
+      '<button class="link" data-action="file">选取音频</button>';
     const mode = person || demo || takes.length ? '' : `<button class="mode" data-action="mode">${icon(online() ? 'shine' : 'headset')}${online() ? 'AI 作曲' : '本机试玩'} · ${configured ? '切换' : '如何启用 AI'}</button>`;
     return mode + heading(...prompts[person]) + choices +
       `<div class="actions">${primary}<div class="extras">${extra}${upload}</div></div>`;
@@ -88,6 +91,7 @@
 
   function show(next, content, focus = true) {
     stop();
+    if (next !== 'trim') selection = null;
     audition = null;
     track = null;
     screen = next;
@@ -116,14 +120,35 @@
           </div>`).join('')}
         </div>`;
       content = heading('三声合拍！', `第三位回应了${names[target]} · 19.2 秒合奏`) +
-        '<div class="now"><span class="playing-part"></span><button data-action="blind" aria-pressed="false">隐藏提示</button></div>' + player() + tracks +
+        `<div class="now"><span class="playing-part"></span>${online() ? '<button data-action="compare">A/B 盲听</button>' : ''}
+          <button data-action="blind" aria-pressed="false">隐藏提示</button></div>` + player() + tracks +
         `<div class="actions">${button('restart', 'again', '再玩一轮')}<div class="extras">${secondary('change', 'back', '换个人接')}
           <button class="link" data-action="restyle">换个风格</button></div></div>`;
     }
     panel.innerHTML = content;
-    if (next === 'preview') previewControls();
-    if (next === 'result') paintPlayer(0);
-    else delete document.body.dataset.blind;
+    if (next === 'preview') {
+      previewControls();
+      drawWave(currentAudio());
+      paintPlayer(0);
+    }
+    if (next === 'result') {
+      paintPlayer(0);
+      drawWave(track);
+      const seek = panel.querySelector('.timeline input');
+      let resume = false;
+      seek.oninput = () => {
+        const to = seek.valueAsNumber;
+        resume ||= playing;
+        stop();
+        position = to;
+        paintPlayer(position);
+        playbackButtons();
+      };
+      seek.onchange = () => {
+        if (resume && position < track.duration) listen();
+        resume = false;
+      };
+    } else delete document.body.dataset.blind;
     if (focus) panel.querySelector('h1').focus({ preventScroll: true });
   }
 
@@ -173,8 +198,14 @@
     }
     const widget = panel.querySelector('.player');
     if (!widget) return;
-    const length = currentAudio().duration;
+    const length = currentAudio()?.duration ?? 3;
     widget.style.setProperty('--filled', (100 * t / length) + '%');
+    const seek = widget.querySelector('input');
+    if (seek) {
+      if (Math.abs(seek.valueAsNumber - t) >= .05) seek.value = t.toFixed(1);
+      const value = `${seek.value} 秒`;
+      if (seek.getAttribute('aria-valuetext') !== value) seek.setAttribute('aria-valuetext', value);
+    }
     const label = Math.max(0, length - t).toFixed(1) + ' 秒';
     const time = widget.querySelector('time');
     if (time.textContent !== label) time.textContent = label;
@@ -187,11 +218,19 @@
       const active = !choice || Number(b.dataset.id) === target;
       if (choice) b.setAttribute('aria-pressed', active);
       b.querySelector('use').setAttribute('href', playing && active && !(choice && audition) ? '#pause' : '#play');
-      const label = playing && active ? '暂停' : position && active ? '继续播放' : '播放';
-      const name = screen === 'preview' ? styles[takes[person].style] :
+      const label = playing && active && !(choice && audition) ? '暂停' : position && active ? '继续播放' : '播放';
+      const name = screen === 'trim' ? '选中片段' : screen === 'preview' ? styles[takes[person].style] :
         screen === 'result' ? '合奏' : names[Number(b.dataset.id || 0)];
       b.setAttribute('aria-label', label + (audition && !choice ? '两小节预览' : name));
     }
+  }
+
+  function drawWave(buffer) {
+    const bars = panel.querySelectorAll('.player i');
+    if (!bars.length) return;
+    const peaks = buffer ? audio.peaks(bars.length, buffer) : [];
+    const max = Math.max(.001, ...peaks);
+    bars.forEach((bar, i) => bar.style.height = (6 + 90 * Math.sqrt((peaks[i] || 0) / max)) + '%');
   }
 
   function stop(pause = false) {
@@ -218,12 +257,7 @@
     try {
       await audio.play(buffer, offset);
       if (ticket !== run) return;
-      const bars = panel.querySelectorAll('.player i');
-      if (bars.length) {
-        const peaks = audio.peaks(bars.length);
-        const max = Math.max(.001, ...peaks);
-        bars.forEach((bar, i) => bar.style.height = (6 + 90 * Math.sqrt(peaks[i] / max)) + '%');
-      }
+      drawWave(buffer);
     } catch {
       if (ticket === run) {
         stop();
@@ -288,7 +322,7 @@
     if (capture) return;
     const session = new AbortController();
     capture = session;
-    const intro = upload ? ['读取音频', '只取前 3 秒，在本机试听。'] :
+    const intro = upload ? ['读取音频', '在本机选出你想用的声音。'] :
       useExample ? ['准备示例中', '即将试听合成声音。'] : ['等待麦克风', '允许后开始录音，最多 3 秒。'];
     show('waiting', heading(...intro) +
       `<div class="actions">${secondary('cancel', 'close', '取消')}</div>`);
@@ -303,7 +337,13 @@
       const context = await audio.ready();
       if (signal.aborted) return;
       if (upload && upload.size > 8 * 1024 * 1024) throw new DOMException('FileSize', 'FileSize');
-      const raw = upload ? mic.checkTake(context, await context.decodeAudioData(await upload.arrayBuffer())) :
+      const decoded = upload && await context.decodeAudioData(await upload.arrayBuffer());
+      if (signal.aborted) return;
+      if (decoded && decoded.duration > mic.limit) {
+        capture = null;
+        return trim(context, decoded);
+      }
+      const raw = upload ? mic.checkTake(context, decoded) :
         useExample ? audio.example(person) :
         await mic.record(context, signal, beginMeter, () => {
           show('waiting', heading('正在处理', '已关闭麦克风，准备试听。') +
@@ -326,7 +366,42 @@
     }
   }
 
+  function trim(context, decoded) {
+    selection = {};
+    const end = Math.ceil((decoded.duration - mic.limit) * 20) / 20;
+    show('trim', heading('选出你的 3 秒', '拖动起点，听听这一段。') +
+      `<div class="trim">
+        <label for="clip-start">起点 <output for="clip-start"></output></label>
+        <input id="clip-start" type="range" min="0" step="0.05" max="${end}" value="0">
+      </div>` + player() +
+      `<div class="actions">${button('use-clip', 'check', '用这一段')}${secondary('cancel', 'back', '返回')}</div>`);
+    const slider = panel.querySelector('#clip-start');
+    function update() {
+      stop();
+      const from = Math.min(slider.valueAsNumber, decoded.duration - mic.limit);
+      const label = `${from.toFixed(2)} – ${(from + mic.limit).toFixed(2)} 秒`;
+      panel.querySelector('output').textContent = label;
+      slider.setAttribute('aria-valuetext', label);
+      try {
+        selection.clip = mic.checkTake(context, decoded, from);
+        panel.querySelector('.description').textContent = '拖动起点，听听这一段。';
+      } catch (error) {
+        selection.clip = null;
+        panel.querySelector('.description').textContent = error.name === 'TooLoud' ?
+          '这段音量过大，换个位置试试。' : '这段太安静了，换个位置试试。';
+      }
+      for (const b of panel.querySelectorAll('[data-action="listen"], [data-action="use-clip"]')) {
+        b.disabled = !selection.clip;
+      }
+      paintPlayer(0);
+      drawWave(selection.clip);
+    }
+    slider.oninput = update;
+    update();
+  }
+
   function reset() {
+    endComparison();
     request?.abort();
     request = null;
     capture?.abort();
@@ -377,7 +452,7 @@
   function help() {
     dialog('三个人，一部手机', `
         <ol>
-          <li><b>1</b><div>随手录一声<p>可以哼一句，也可以敲一下杯子。录音最多 3 秒，选取音频只用前 3 秒。</p></div></li>
+          <li><b>1</b><div>随手录一声<p>可以哼一句，也可以敲一下杯子。录音最多 3 秒，也可以从音频文件里选一段。</p></div></li>
           <li><b>2</b><div>挑个声音传给朋友<p>原声只供对照。选人声润色或八音盒，听听本机效果，传给下一位。</p></div></li>
           <li><b>3</b><div>选个人回应<p>第三位选好要接的人再录一段。合奏时先听三段独奏，再听两人的问答。</p></div></li>
         </ol>
@@ -425,16 +500,18 @@
     }
   }
 
+  function nextParticipant() {
+    // 换风格时也能撤回其他人的录音。先处理尚未确认的声部，再补录缺席者。
+    person = [0, 1, 2].find(i => !takes[i]?.confirmed) ?? 2;
+    show(takes[person] && !takes[person].confirmed ? 'preview' : 'invite');
+  }
+
   function advance() {
     stop();
     if (online() && !takes[person].consent) return askConsent();
     takes[person].confirmed = true;
     if (person < 2) {
-      person = [0, 1, 2].find(i => !takes[i]?.confirmed) ?? 2;
-      if (takes[person] && !takes[person].confirmed) {
-        show('preview');
-        paintPlayer(0);
-      } else show('invite');
+      nextParticipant();
     } else if (online()) {
       generate();
     } else {
@@ -461,7 +538,81 @@
       `独听${names[id]} · ${styles[takes[id].style]}` : song.muted != null ?
         `${names[id]}已静音 · 其余声部继续` : `第三位回应了${names[target]} · 19.2 秒合奏`;
     if (resume) listen();
-    else paintPlayer(position);
+    else {
+      drawWave(track);
+      paintPlayer(position);
+    }
+  }
+
+  function compare() {
+    dialog('哪一版更好听？', `
+      <p>用同一组录音做了两版。播放顺序随机，听完选出你喜欢的一版。</p>
+      <div class="choices samples">${['A','B'].map((name, id) =>
+        `<button data-action="sample" data-id="${id}" aria-pressed="false">${icon('play')}听 ${name}</button>`).join('')}
+      </div>
+      <div class="remove votes">${['喜欢 A','喜欢 B','差不多'].map((label, id) =>
+        `<button data-action="vote" data-id="${id}" disabled>${label}</button>`).join('')}</div>
+      <p class="verdict" role="status" hidden></p>
+      <p>对比只在本机进行，选择不会保存。</p>`);
+    const tracks = audio.balance(song.mix, score.local(takes, target).mix);
+    const ai = Math.random() < .5 ? 0 : 1;
+    comparison = { tracks: ai ? tracks.reverse() : tracks, ai, heard: new Set(), active: null };
+  }
+
+  function stopSample() {
+    if (!comparison) return;
+    audio.stop();
+    cancelAnimationFrame(comparison.frame);
+    comparison.active = null;
+    for (const b of modal.querySelectorAll('[data-action="sample"]')) {
+      b.setAttribute('aria-pressed', false);
+      b.querySelector('use').setAttribute('href', '#play');
+    }
+  }
+
+  function endComparison() {
+    stopSample();
+    comparison = null;
+  }
+
+  async function sample(b) {
+    const pair = comparison;
+    const id = Number(b.dataset.id);
+    const wasPlaying = pair.active === id;
+    stopSample();
+    if (wasPlaying) return;
+    pair.active = id;
+    b.setAttribute('aria-pressed', true);
+    b.querySelector('use').setAttribute('href', '#pause');
+    try {
+      await audio.play(pair.tracks[id]);
+    } catch {
+      if (comparison === pair) {
+        stopSample();
+        modal.querySelector('p').textContent = '播放失败，请重试。';
+      }
+      return;
+    }
+    if (comparison !== pair || pair.active !== id) return;
+    pair.heard.add(id);
+    if (pair.heard.size === 2 && modal.querySelector('.verdict').hidden) {
+      modal.querySelectorAll('[data-action="vote"]').forEach(button => button.disabled = false);
+    }
+    function tick() {
+      if (comparison !== pair || pair.active !== id) return;
+      if (audio.time() >= pair.tracks[id].duration) return stopSample();
+      pair.frame = requestAnimationFrame(tick);
+    }
+    tick();
+  }
+
+  function vote(id) {
+    stopSample();
+    const verdict = modal.querySelector('.verdict');
+    const pick = id === 2 ? '两版差不多' : `你喜欢 ${id ? 'B' : 'A'} 版`;
+    verdict.hidden = false;
+    verdict.textContent = `${pick}。${comparison.ai ? 'B' : 'A'} 是 AI 作曲，${comparison.ai ? 'A' : 'B'} 是本机编排。`;
+    modal.querySelectorAll('[data-action="vote"]').forEach(b => b.disabled = true);
   }
 
   function removeTake(id) {
@@ -471,23 +622,31 @@
     if (modal.open) modal.close();
     delete takes[id];
     while (takes.length && !takes.at(-1)) takes.pop();
-    person = [0, 1, 2].find(i => !takes[i]);
     song = null;
     if (!takes.length) demo = false;
-    show('invite');
+    nextParticipant();
   }
 
   file.addEventListener('change', () => {
-    const selection = file.files[0];
+    const upload = file.files[0];
     file.value = '';
-    if (selection && (screen === 'invite' || screen === 'error')) record(false, selection);
+    if (upload && (screen === 'invite' || screen === 'error')) record(false, upload);
   });
 
   document.addEventListener('click', event => {
     const b = event.target.closest('button[data-action]');
     if (!b) return;
     switch (b.dataset.action) {
-      case 'file': file.click(); break;
+      case 'file': stop(); file.click(); break;
+      case 'use-clip':
+        stop();
+        saveTake(selection.clip);
+        show('preview');
+        selectStyle('polish');
+        break;
+      case 'compare': compare(); break;
+      case 'sample': sample(b); break;
+      case 'vote': vote(Number(b.dataset.id)); break;
       case 'mode': selectMode(); break;
       case 'online':
       case 'local':
@@ -562,13 +721,18 @@
           ${button('restart', 'again', '清空并重来')}`);
         break;
       case 'help': help(); break;
-      case 'dismiss': modal.close(); break;
+      case 'dismiss': endComparison(); modal.close(); break;
       case 'restart': reset(); break;
     }
   });
-  modal.addEventListener('close', () => previousFocus?.focus());
+  modal.addEventListener('close', () => {
+    if (!modal.open) endComparison();
+    if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+    previousFocus = null;
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      stopSample();
       if (capture) cancelCapture();
       else if (playing) stop(true);
     }

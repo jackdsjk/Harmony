@@ -29,9 +29,10 @@ class ComposerTest(unittest.TestCase):
         ]
         self.score = {
             "parts": [
-                {"notes": [{"step": n * 3, "midi": 60 + n, "velocity": 85, "source": n}
-                           for n in range(len(t["hits"]))], "brightness": 70, "decay": 40}
-                for t in self.takes
+                {"kind": kind, "brightness": 70, "decay": 40,
+                 "notes": [{"step": n * 3, "midi": 60 + n, "velocity": 85, "source": n}
+                           for n in range(len(t["hits"]))]}
+                for kind, t in zip(["sung", "object", "speech"], self.takes)
             ],
             "chords": [{"root": 48, "mood": "major"} for _ in range(8)],
             "groove": "pulse",
@@ -81,6 +82,46 @@ class ComposerTest(unittest.TestCase):
         config = json.loads(request.data)["generationConfig"]
         self.assertEqual(config["thinkingConfig"], {"thinkingLevel": "LOW"})
 
+    def test_one_take_changes_style_without_changing_audio(self):
+        requests = []
+        for style in ["polish", "instrument"]:
+            self.takes[0]["style"] = style
+            self.request(_response(self.score))
+            requests.append(json.loads(self.open.call_args.args[0].data))
+        first, second = requests
+        a, b = [req["systemInstruction"]["parts"][0]["text"].splitlines() for req in requests]
+        self.assertEqual(a[:-3], b[:-3])
+        self.assertIn("0 号声部选择 人声润色", a[-3])
+        self.assertIn("0 号声部选择 乐器化", b[-3])
+        self.assertEqual(a[-2:], b[-2:])
+        self.assertEqual(first["contents"][0]["parts"][2:], second["contents"][0]["parts"][2:])
+
+    def test_object_accents_preserve_model_notes(self):
+        for index, count in [(0, 3), (1, 2)]:
+            part = self.score["parts"][index]
+            part["kind"] = "object"
+            notes = part["notes"]
+            extra = dict(notes[0], step=1, midi=84, velocity=19)
+            for decorated in [[notes[0], extra, *notes[1:]], [dict(notes[0], velocity=2), extra, *notes[1:]]]:
+                with patch.dict(part, notes=decorated):
+                    result = self.request(_response(self.score), target=index)
+                melody = result["parts"][index]["notes"]
+                self.assertEqual(len(melody), count)
+                self.assertEqual(melody, [max(decorated[:2], key=lambda n: n["velocity"]), *notes[1:]])
+            with patch.dict(part, notes=notes[:-1]):
+                self.failure("invalid_score", _response(self.score), target=index)
+            with patch.dict(part, notes=[dict(n, source=count-1-n["source"]) for n in notes]):
+                self.failure("invalid_score", _response(self.score), target=index)
+
+    def test_single_strike_and_connected_voice(self):
+        one = self.score["parts"][2]
+        one["kind"] = "object"
+        one["notes"].append(dict(one["notes"][0], step=8, midi=67, velocity=45))
+        for kind in ["speech", "sung"]:
+            part = self.score["parts"][1]
+            with patch.dict(part, kind=kind, notes=part["notes"][:1]):
+                self.assertEqual(self.request(_response(self.score)), self.score)
+
     def test_untrusted_output(self):
         self.failure("unusable", _response({"error": "unusable"}))
         for body in [b"not json", b"{}", b'{"candidates":[]}', b"x" * 131073,
@@ -88,8 +129,12 @@ class ComposerTest(unittest.TestCase):
             self.failure("invalid_score", body)
         parts = self.score["parts"]
         notes = parts[0]["notes"]
+        with patch.dict(parts[0]):
+            del parts[0]["kind"]
+            self.failure("invalid_score", _response(self.score))
         for obj, key, bad in [
             (self.score, "parts", parts[:2]), (self.score, "chords", []),
+            (parts[0], "kind", "instrument"), (parts[1], "kind", None),
             (self.score, "groove", "noise"), (self.score["chords"][2], "root", 60),
             (parts[1], "brightness", True), (parts[2], "decay", 0),
             (parts[0], "notes", []), (notes[1], "step", 0), (notes[1], "step", 11),

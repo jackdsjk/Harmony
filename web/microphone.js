@@ -3,14 +3,15 @@
   const limit = 3;
   const error = name => new DOMException(name, name);
 
-  function checkTake(context, decoded) {
-    const length = Math.min(decoded.length, limit * decoded.sampleRate);
+  function checkTake(context, decoded, offset = 0) {
+    const start = Math.round(offset * decoded.sampleRate);
+    const length = Math.min(decoded.length - start, limit * decoded.sampleRate);
     if (length < decoded.sampleRate * .01) throw error('TooShort');
     const mono = context.createBuffer(1, length, decoded.sampleRate);
     const data = mono.getChannelData(0);
     for (let c = 0; c < decoded.numberOfChannels; c++) {
       const channel = decoded.getChannelData(c);
-      for (let i = 0; i < length; i++) data[i] += channel[i] / decoded.numberOfChannels;
+      for (let i = 0; i < length; i++) data[i] += channel[start + i] / decoded.numberOfChannels;
     }
     let peak = 0, clipped = 0;
     for (const value of data) {

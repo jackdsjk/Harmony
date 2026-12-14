@@ -65,9 +65,19 @@
   }
 
   // 每个音头只解析一次。测量原录音的高频分量，给八音盒保留实物的明暗与冲击感。
-  function prepare({ raw, hits }) {
+  function prepare({ raw, hits }, spoken) {
     const rate = raw.sampleRate;
     const src = polish(raw).getChannelData(0);
+    if (spoken) {
+      // 语音保留为整句，裁掉首尾低电平并留少量气口，不能按音头拆字。
+      let peak = .01, begin = 0, end = src.length;
+      for (const x of src) peak = Math.max(peak, Math.abs(x));
+      while (begin < end && Math.abs(src[begin]) < peak * .035) begin++;
+      while (end > begin && Math.abs(src[end - 1]) < peak * .035) end--;
+      const margin = Math.round(rate * .02);
+      return { rate, samples: src.subarray(Math.max(0, begin - margin), Math.min(raw.length, end + margin)),
+        gain: Math.min(12, .64 / peak) };
+    }
     return hits.map(({ ms, midi }, i) => {
       const begin = Math.round(ms * rate / 1000);
       const end = hits[i + 1] ? Math.round(hits[i + 1].ms * rate / 1000) : raw.length;
@@ -85,10 +95,27 @@
     });
   }
 
+  function speak(dst, rate, voice, onset) {
+    const { rate: sourceRate, samples, gain } = voice;
+    const length = Math.round(samples.length * rate / sourceRate);
+    // 最多加速 25%，不截尾字。半小节装不下时由乐音完整回应，齐收只奏和声。
+    if (dst.length <= rate * .6 || length > dst.length * 1.25) return;
+    const start = Math.min(onset, Math.max(0, dst.length - length));
+    const count = Math.min(length, dst.length);
+    for (let i = 0; i < count; i++) {
+      const pos = i * samples.length / count;
+      const a = Math.floor(pos);
+      const value = samples[a] + ((samples[a + 1] || 0) - samples[a]) * (pos - a);
+      dst[start + i] = value * gain * Math.min(1, i / (.006 * rate), (count - i) / (.012 * rate));
+    }
+  }
+
   function phrase(rate, grains, instrument, part, groove, rhythm = part.notes, duration = bar) {
     const result = new Float32Array(Math.round(rate * duration));
     const offset = step => Math.round(rate * duration / bar *
       (step * .15 + (groove === 'swing' && step % 2 ? .04 : 0)));
+    const spoken = !instrument && part.kind === 'speech';
+    if (spoken) speak(result, rate, grains, offset(rhythm[0].step));
     // 不颠倒润色人声的咬字顺序。第三人的素材不够时延用相邻音头，避免句尾跳回句首。
     const sources = part.notes.map(note => note.source);
     if (!instrument) sources.sort((a, b) => a - b);
@@ -96,19 +123,29 @@
       // 问答处沿用起句的重音、落点，音色、音头和旋律始终取自答句。
       const index = Math.floor(n * part.notes.length / rhythm.length);
       const note = part.notes[index];
-      const grain = grains[sources[index]];
-      const { samples, tuning, edge } = grain;
       const start = offset(step);
       const end = offset(rhythm[n + 1]?.step ?? 16);
       const count = Math.min(end - start, Math.round(rate * (0.34 + .014 * part.decay)));
       const level = .18 + .006 * Math.sqrt(note.velocity * velocity);
-      const bright = .55 * (part.brightness / 100) + .45 * edge;
       const angle = tau * hz(note.midi);
+      const decay = .08 + part.decay * .004;
+      if (spoken || (!instrument && note.echo && rhythm === part.notes)) {
+        // 问答节奏由和声强调，不随每个落点重播字词。
+        for (let i = 0; i < count; i++) {
+          const t = i / rate;
+          const tone = Math.sin(angle * t) + .003 * part.brightness * Math.sin(angle * 2 * t);
+          result[start + i] += .32 * level * tone * Math.exp(-t / decay) *
+            Math.min(1, t * 240, (count - i) / (.015 * rate));
+        }
+        return;
+      }
+      const grain = grains[sources[index]];
+      const { samples, tuning, edge } = grain;
+      const bright = .55 * (part.brightness / 100) + .45 * edge;
       // 把谱面音高折回录音附近的八度，按实测基频微调，不把低音人声推成尖声。
       const delta = tuning ? note.midi - tuning : 0;
       const speed = grain.rate / rate * 2 ** (delta / 12 - Math.round(delta / 12));
       const filter = 1 - Math.exp(-tau * (1400 + 9800 * bright) / rate);
-      const decay = .08 + part.decay * .004;
       let body = 0;
       for (let i = 0; i < count; i++) {
         const pos = i * speed;
@@ -163,6 +200,13 @@
       previous = Math.min(16 - hits.length + n, Math.max(previous + 1, at));
       return { step: previous, source: n, midi: midi || [67, 69, 72, 69][n % 4], velocity: 45 + level * .5 };
     });
+    if (notes.length === 1) {
+      // 单次起音保留一个主重音，后两个弱音沿用同一音色，发展出简短的旋律。
+      const root = notes[0].midi;
+      const direction = root > 76 ? -1 : 1;
+      notes.push({ step: 4, source: 0, midi: root + 4 * direction, velocity: 45, echo: true },
+        { step: 8, source: 0, midi: root + 7 * direction, velocity: 35, echo: true });
+    }
     return { notes, brightness: 50, decay: 55 };
   }
 
@@ -209,7 +253,7 @@
     const stems = takes.map((take, i) => {
       const stem = buffer(rate, 8);
       const track = stem.getChannelData(0);
-      const grains = prepare(take);
+      const grains = prepare(take, parts[i].kind === 'speech' && take.style !== 'instrument');
       const play = (part, rhythm, duration) =>
         phrase(rate, grains, take.style === 'instrument', part, groove, rhythm, duration);
       const solo = play(parts[i]);
@@ -219,7 +263,7 @@
       if (i === target) track.set(solo, frame(9.6));
       if (i === 2) track.set(play(parts[i], parts[target].notes), frame(12));
       track.set(solo, frame(14.4));
-      // 第八小节空三拍，每人用自己的尾音在最后一拍齐收。
+      // 第八小节空三拍，每人在最后一拍齐收，语音用和声代替零碎字词。
       const last = { ...parts[i].notes.at(-1), step: 0 };
       const ending = { ...parts[i], notes: [last] };
       track.set(play(ending, ending.notes, .6), frame(18.6));

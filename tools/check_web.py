@@ -144,6 +144,14 @@ def check(browser, width, height, live=False):
     tap("mute", '[data-id="0"]')
     assert not page.locator("#singer0.live").count()
     tap("mix")
+    seek = page.locator(".timeline input")
+    seek.press("PageUp")
+    page.wait_for_function("HarmonySound.time()>=1")
+    tap("listen")
+    seek.press("Home")
+    seek.press("ArrowRight")
+    assert seek.input_value() == "0.1"
+    tap("listen")
     tap("change")
     for choice in [0, 1, 0, 1, 0]:
         tap("target", f'[data-id="{choice}"]')

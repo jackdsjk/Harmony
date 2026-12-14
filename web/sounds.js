@@ -65,9 +65,9 @@
     return current ? Math.min(current.source.buffer.duration, context.currentTime - current.start) : position;
   }
 
-  // 用正在播放的示例生成等时宽的峰值，静音处留白。
-  function peaks(count) {
-    const samples = current?.source.buffer.getChannelData(0);
+  // 分窗读取峰值。暂停、裁剪与播放时使用同一套波形。
+  function peaks(count, buffer = current?.source.buffer) {
+    const samples = buffer?.getChannelData(0);
     if (!samples) return [];
     const width = samples.length / count;
     return Array.from({ length: count }, (_, i) => {
@@ -114,5 +114,25 @@
     current = { source, level, start: now - position };
   }
 
-  window.HarmonySound = { ready, example, play, stop, time, peaks };
+  // 只衰减均方根电平较高的一段，保留原始混音与动态范围。
+  function balance(a, b) {
+    const tracks = [a, b];
+    const rms = tracks.map(buffer => {
+      const data = buffer.getChannelData(0);
+      let sum = 0;
+      for (const x of data) sum += x * x;
+      return Math.sqrt(sum / data.length);
+    });
+    const target = Math.min(...rms);
+    return tracks.map((buffer, i) => {
+      if (!target || rms[i] === target) return buffer;
+      const copy = context.createBuffer(1, buffer.length, buffer.sampleRate);
+      const src = buffer.getChannelData(0);
+      const dst = copy.getChannelData(0);
+      for (let j = 0; j < src.length; j++) dst[j] = src[j] * (target / rms[i]);
+      return copy;
+    });
+  }
+
+  window.HarmonySound = { ready, example, play, stop, time, peaks, balance };
 })();
