@@ -1,4 +1,4 @@
-"""纯模拟 Gemini 传输。占位文本不包含音频，测试不访问外网。"""
+"""纯模拟 Gemini 与 Astra 传输。占位文本不包含音频，测试不访问外网。"""
 
 import json
 import unittest
@@ -18,6 +18,14 @@ def _response(score, finish="STOP"):
         {"text": json.dumps(score)},
     ]}}
     return json.dumps({"candidates": [candidate]}).encode()
+
+
+def _astra_response(result):
+    return {"status": "completed", "output": [
+        {"type": "reasoning"},
+        {"type": "message", "status": "completed", "role": "assistant",
+         "content": [{"type": "output_text", "text": json.dumps({"result": result})}]},
+    ]}
 
 
 class ComposerTest(unittest.TestCase):
@@ -81,6 +89,75 @@ class ComposerTest(unittest.TestCase):
         request = self.open.call_args.args[0]
         config = json.loads(request.data)["generationConfig"]
         self.assertEqual(config["thinkingConfig"], {"thinkingLevel": "LOW"})
+
+    def astra(self, response, **options):
+        config = {"api_key": "dummy", "base_url": "https://example.invalid/music/v1",
+                  "model": "vendor/gpt-6.3-astra", "timeout": 15}
+        self.open.return_value = BytesIO(json.dumps(response).encode())
+        return composer.compose_astra(self.takes, 0, **(config | options))
+
+    def test_astra_contract(self):
+        self.assertEqual(self.astra(_astra_response(self.score)), self.score)
+        request = self.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.invalid/music/v1/responses")
+        self.assertEqual(request.get_header("Authorization"), "Bearer dummy")
+        self.assertEqual(self.open.call_args.kwargs["timeout"], 15)
+        self.assertNotIn(b"dummy", request.data)
+        self.assertIsNone(self.build.call_args.args[0].redirect_request(None))
+        payload = json.loads(request.data)
+        self.assertIs(payload["store"], False)
+        self.assertEqual(payload["model"], "vendor/gpt-6.3-astra")
+        self.assertIn("result", payload["instructions"])
+        self.assertIn("0 号声部选择 人声润色", payload["instructions"])
+        self.assertIn("1 号声部选择 乐器化", payload["instructions"])
+        fmt = payload["text"]["format"]
+        self.assertIs(fmt["strict"], True)
+        self.assertEqual((fmt["type"], fmt["name"]), ("json_schema", "harmony"))
+        self.assertEqual(fmt["schema"]["required"], ["result"])
+        self.assertIs(fmt["schema"]["additionalProperties"], False)
+        self.assertEqual(fmt["schema"]["properties"]["result"], composer._SCHEMA)
+        message, = payload["input"]
+        self.assertEqual(message["role"], "user")
+        parts = message["content"]
+        self.assertEqual(len(parts), 7)
+        self.assertIn("target=0", parts[0]["text"])
+        for i, take in enumerate(self.takes):
+            label, audio = parts[1+2*i:3+2*i]
+            self.assertEqual(label["type"], "input_text")
+            self.assertEqual(json.loads(label["text"]),
+                             {"part": i, "style": take["style"], "hits": take["hits"]})
+            self.assertEqual(audio, {"type": "input_audio", "audio_url": "data:audio/wav;base64," + take["audio"]})
+
+    def test_astra_rejects_incomplete_and_invalid_scores(self):
+        response = _astra_response(self.score)
+        message = response["output"][-1]
+        text = message["content"][0]
+        invalid = [None, {}, {"output": []}, dict(response, status="incomplete"), dict(response, output=[]),
+                   dict(response, output=[message, message]), dict(response, error={"message": "private"}),
+                   _astra_response(dict(self.score, chords=[]))]
+        for bad_message in [dict(message, status="incomplete"), dict(message, content=[]),
+                            dict(message, content=[{"type": "refusal", "refusal": "private"}]),
+                            dict(message, content=[dict(text, text="truncated")]),
+                            dict(message, content=[dict(text, text=json.dumps(self.score))])]:
+            invalid.append(dict(response, output=[bad_message]))
+        for bad in invalid:
+            with self.assertRaisesRegex(composer.CompositionError, "^invalid_score$"):
+                self.astra(bad)
+        with self.assertRaisesRegex(composer.CompositionError, "^unusable$"):
+            self.astra(_astra_response({"error": "unusable"}))
+
+    def test_astra_errors(self):
+        for config in [{"api_key": ""}, {"model": "bad alias"}, {"base_url": "http://example.invalid/v1"}]:
+            with self.assertRaises(composer.CompositionError):
+                self.astra({}, **config)
+        self.build.assert_not_called()
+        for status, code in [(400, "unsupported"), (404, "unsupported"), (422, "unsupported"),
+                             (403, "auth"), (429, "rate_limit"), (504, "timeout"), (302, "unavailable")]:
+            self.open.side_effect = HTTPError("", status, "private", {}, BytesIO(b"private"))
+            with self.assertRaisesRegex(composer.CompositionError, "^" + code + "$"):
+                self.astra({})
+        self.open.side_effect = HTTPError("", 400, "private", {}, BytesIO(b"private"))
+        self.failure("unavailable")
 
     def test_one_take_changes_style_without_changing_audio(self):
         requests = []

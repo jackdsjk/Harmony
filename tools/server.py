@@ -6,10 +6,13 @@ import json
 import math
 import os
 import re
+import secrets
 import struct
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import BoundedSemaphore
+from urllib.parse import urlsplit
 
 if __package__:
     from . import composer
@@ -18,6 +21,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "gemini-3.6-flash"
+ASTRA_MODEL = "gpt-6.3-astra"
 STATIC = {"index.html", "style.css", "app.js", "sounds.js", "microphone.js",
           "timbre.js", "score.js", "cloud.js"}
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
@@ -30,11 +34,40 @@ def settings():
         for line in path.read_text(encoding="utf-8").splitlines():
             name, _, value = line.partition("=")
             values[name.strip()] = value.strip().strip("\"'")
-    key = os.getenv("GEMINI_API_KEY", values.get("GEMINI_API_KEY", "")).strip()
-    model = os.getenv("GEMINI_MODEL", values.get("GEMINI_MODEL", MODEL))
-    if not re.fullmatch(r"[a-zA-Z0-9._-]+", model):
-        raise SystemExit("请检查 GEMINI_MODEL。")
-    return key, model
+
+    def read(name):
+        return os.getenv(name, values.get(name, "")).strip()
+
+    # 保留旧版只配置 Gemini 的用法。中转的地址与密钥必须来自同一处，避免误发给另一个服务。
+    provider = read("HARMONY_PROVIDER") or ("astra" if read("ASTRA_API_KEY") or read("ASTRA_BASE_URL") else "gemini")
+    if provider == "astra":
+        key, url = read("ASTRA_API_KEY"), read("ASTRA_BASE_URL")
+        if key and ("ASTRA_API_KEY" in os.environ) != ("ASTRA_BASE_URL" in os.environ):
+            raise SystemExit("请在同一份 .env 或同一个终端中设置 ASTRA_API_KEY 和 ASTRA_BASE_URL。")
+        return dict(provider=provider, api_key=key, model=read("ASTRA_MODEL") or ASTRA_MODEL, base_url=url)
+    if provider == "gemini":
+        return dict(provider=provider, api_key=read("GEMINI_API_KEY"), model=read("GEMINI_MODEL") or MODEL)
+    raise SystemExit("HARMONY_PROVIDER 只支持 astra 或 gemini。")
+
+
+def astra_endpoint(value):
+    """明确指定收件方。只允许 HTTPS 域名、可选端口和路径，不接受用户名、查询串或片段。"""
+    try:
+        if not value.isascii() or re.search(r"[\x00-\x20\x7f?#\\]", value):
+            raise ValueError
+        url = urlsplit(value)
+        if (url.scheme != "https" or not url.hostname or url.port == 0
+                or not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]+)?", url.netloc)
+                or len(url.hostname) > 253
+                or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                           for label in url.hostname.split("."))):
+            raise ValueError
+        path = url.path.rstrip("/") or "/v1"
+        if not re.fullmatch(r"(?:/[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*)*/v1", path):
+            raise ValueError
+    except ValueError:
+        raise SystemExit("请将 ASTRA_BASE_URL 设为中转的 HTTPS 地址，形如 https://域名/v1，不要附带密钥。") from None
+    return "https://" + url.netloc.lower() + path
 
 
 def validate_take(take):
@@ -115,7 +148,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": "forbidden"})
         name = self.path.split("?", 1)[0][1:] or "index.html"
         if name == "api/status":
-            return self.reply(200, {"configured": bool(self.server.api_key)})
+            if not self.server.api_key:
+                return self.reply(200, {"configured": False})
+            return self.reply(200, {"configured": True, "provider": self.server.provider,
+                                    "host": self.server.destination, "route": self.server.route})
         if name not in STATIC:
             return self.reply(404, {"error": "not_found"})
         path = ROOT / "web" / name
@@ -138,7 +174,11 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 400000:
                 return self.reply(413, {"error": "input"})
-            takes, target = parse_request(self.rfile.read(size))
+            # 先读完限长的请求体，避免关闭连接时丢失发给浏览器的 409 提示。
+            body = self.rfile.read(size)
+            if self.headers.get("X-Harmony-Route") != self.server.route:
+                return self.reply(409, {"error": "changed"})
+            takes, target = parse_request(body)
         except (ValueError, RecursionError, TimeoutError):
             return self.reply(400, {"error": "input"})
         except composer.CompositionError:
@@ -150,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
             score = self.server.compose(takes, target, api_key=self.server.api_key,
                                         model=self.server.model, timeout=40)
         except composer.CompositionError as exc:
-            known = ("auth", "timeout", "rate_limit", "invalid_score", "unusable")
+            known = ("auth", "timeout", "rate_limit", "invalid_score", "unusable", "unsupported")
             return self.reply(502, {"error": exc.code if exc.code in known else "unavailable"})
         except Exception:
             return self.reply(502, {"error": "unavailable"})
@@ -159,8 +199,29 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {"score": score})
 
 
-def create_server(port=4173, *, api_key="", model=MODEL, compose=composer.compose):
+def create_server(port=4173, *, api_key="", provider="gemini", model=None, base_url="", compose=None):
+    if provider == "astra":
+        model = model or ASTRA_MODEL
+        if not re.fullmatch(r"[a-zA-Z0-9._:/-]+", model):
+            raise SystemExit("请检查 ASTRA_MODEL。")
+        if api_key or base_url:
+            base_url = astra_endpoint(base_url)
+        destination = urlsplit(base_url).netloc
+        compose = compose or partial(composer.compose_astra, base_url=base_url)
+    elif provider == "gemini":
+        model = model or MODEL
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", model):
+            raise SystemExit("请检查 GEMINI_MODEL。")
+        destination = "generativelanguage.googleapis.com"
+        compose = compose or composer.compose
+    else:
+        raise ValueError("未知的作曲服务。")
+    if api_key and not re.fullmatch(r"[!-~]+", api_key):
+        raise SystemExit("请检查模型密钥的格式。")
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.provider = provider
+    server.destination = destination
+    server.route = secrets.token_hex(16)
     server.api_key = api_key
     server.model = model
     server.compose = compose
@@ -172,9 +233,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default=4173, type=int)
     args = parser.parse_args()
-    key, model_name = settings()
-    with create_server(args.port, api_key=key, model=model_name) as server:
-        mode = "已配置 Gemini，等待三人授权" if key else "未配置 GEMINI_API_KEY，仅本机试玩"
+    with create_server(args.port, **settings()) as server:
+        mode = ("已配置 " + server.provider + "，等待三人授权" if server.api_key else "未配置密钥，仅本机试玩")
         print(f"Harmony · http://127.0.0.1:{server.server_port}/ · {mode}", flush=True)
         try:
             server.serve_forever()

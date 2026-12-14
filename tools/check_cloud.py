@@ -9,6 +9,7 @@ import wave
 from io import BytesIO
 from threading import Thread
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from playwright.sync_api import sync_playwright
 
@@ -17,25 +18,42 @@ import composer
 from server import create_server
 
 
-def check(browser):
+def check(browser, *, gemini=False):
     calls, requests, errors, inputs = [], [], [], []
     styles = ["polish", "instrument", "instrument"]
+    relay = "https://relay.example/v1"
+    config = {} if gemini else {"provider": "astra", "model": "gpt-6.3-astra", "base_url": relay}
 
-    def gemini_reply(request, *, timeout):
+    def model_reply(request, *, timeout):
         # 拦截最终传输，保留服务端真实的音频封装、提示词、请求构造和响应校验。
         payload = json.loads(request.data)
-        parts = payload["contents"][0]["parts"]
+        if gemini:
+            assert request.full_url.startswith("https://generativelanguage.googleapis.com/v1beta/models/")
+            parts = payload["contents"][0]["parts"]
+            instructions = payload["systemInstruction"]["parts"][0]["text"]
+        else:
+            assert request.full_url == relay + "/responses"
+            assert request.get_header("Authorization") == "Bearer fake"
+            assert payload["model"] == config["model"] and payload["store"] is False
+            assert payload["text"]["format"]["strict"] is True
+            parts = payload["input"][0]["content"]
+            assert [part["type"] for part in parts] == ["input_text"] + ["input_text", "input_audio"] * 3
+            instructions = payload["instructions"]
         target = int(parts[0]["text"].split("target=")[1][0])
         takes = [json.loads(item["text"]) for item in parts[1::2]]
-        instructions = payload["systemInstruction"]["parts"][0]["text"]
         assert len(takes) == 3 and len(parts) == 7
         fingerprints = []
         for i, take in enumerate(takes):
             style = "人声润色" if take["style"] == "polish" else "乐器化"
             assert f"{i} 号声部选择 {style}" in instructions
-            clip = parts[2 * i + 2]["inlineData"]
-            assert clip["mimeType"] == "audio/wav"
-            data = base64.b64decode(clip["data"], validate=True)
+            clip = parts[2 * i + 2]
+            if gemini:
+                assert clip["inlineData"]["mimeType"] == "audio/wav"
+                encoded = clip["inlineData"]["data"]
+            else:
+                prefix, encoded = clip["audio_url"].split(",", 1)
+                assert prefix == "data:audio/wav;base64"
+            data = base64.b64decode(encoded, validate=True)
             assert data.startswith(b"RIFF") and len(data) <= 96044
             fingerprints.append(hash(data))
         calls.append((target, [t["style"] for t in takes]))
@@ -53,11 +71,18 @@ def check(browser):
             "chords": [{"root": 48, "mood": "major"}] * 8,
             "groove": "straight",
         }
-        reply = {"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(score)}]}}
-        return BytesIO(json.dumps({"candidates": [reply]}).encode())
+        if gemini:
+            reply = {"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(score)}]}}
+            response = {"candidates": [reply]}
+        else:
+            content = [{"type": "output_text", "text": json.dumps({"result": score})}]
+            response = {"status": "completed", "output": [
+                {"type": "message", "role": "assistant", "status": "completed", "content": content}
+            ]}
+        return BytesIO(json.dumps(response).encode())
 
-    with patch.object(composer, "build_opener") as build, create_server(port=0, api_key="fake") as server:
-        build.return_value.open.side_effect = gemini_reply
+    with patch.object(composer, "build_opener") as build, create_server(port=0, api_key="fake", **config) as server:
+        build.return_value.open.side_effect = model_reply
         Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/"
         page = browser.new_page(viewport={"width": 320, "height": 568}, is_mobile=True,
@@ -80,6 +105,19 @@ def check(browser):
 
         def tap(action, suffix=""):
             page.locator(f'[data-action="{action}"]{suffix}').tap()
+
+        def ask_consent(previous):
+            tap("next")
+            page.wait_for_selector("dialog[open] [data-action=consent]")
+            dialog = page.locator("dialog[open]")
+            text = dialog.inner_text().lower()
+            if gemini:
+                assert "gemini" in text and "google" in text and "55" in text
+                assert "relay.example" not in text and "astra" not in text
+            else:
+                assert "relay.example" in text and "astra" in text
+                assert not any(word in dialog.inner_html().lower() for word in ("google", "gemini", "55 天"))
+            assert len(requests) == len(calls) == previous
 
         def switch_track(action, suffix=""):
             before = page.evaluate("HarmonySound.time()")
@@ -126,15 +164,13 @@ def check(browser):
                     tap("audition")
                     assert page.evaluate("window.playedDuration === 4.8")
                     assert not requests and not calls
-                tap("next")
-                page.wait_for_selector("dialog[open] [data-action=consent]")
+                ask_consent(0)
                 if person == 2:
                     page.keyboard.press("Escape")
                     page.wait_for_selector("dialog", state="hidden")
                     state("preview")
                     assert not requests and not calls
-                    tap("next")
-                    page.wait_for_selector("dialog[open] [data-action=consent]")
+                    ask_consent(0)
                 assert not requests and not calls
                 tap("consent")
 
@@ -198,9 +234,7 @@ def check(browser):
             page.wait_for_timeout(1050)
             tap("finish")
             state("preview")
-            tap("next")
-            page.wait_for_selector("dialog[open] [data-action=consent]")
-            assert len(requests) == 3
+            ask_consent(3)
             tap("consent")
             state("invite")
             assert page.locator("body").get_attribute("data-person") == "2"
@@ -214,7 +248,7 @@ def check(browser):
             tap("edit", '[data-id="0"]')
             state("preview")
             tap("style", '[data-style="instrument"]')
-            tap("next")
+            ask_consent(4)
             tap("consent")
             state("invite")
             tap("next")
@@ -282,10 +316,12 @@ def check(browser):
                     tap("style", '[data-style="raw"]')
                     assert page.evaluate("HarmonySound.peaks(12)[0] > .05")
                     tap("style", '[data-style="polish"]')
-                tap("next")
                 if i == 0:
+                    ask_consent(6)
                     assert "3.0 秒" in page.locator(".take-info").inner_text()
                     tap("local")
+                else:
+                    tap("next")
             state("result")
             assert "本机音效" in page.locator("#privacy").inner_text()
             assert not page.evaluate("__harmonyTracks.length")
@@ -304,7 +340,7 @@ def check(browser):
             for _ in range(3):
                 state("invite")
                 select_clip()
-                tap("next")
+                ask_consent(6)
                 tap("consent")
             state("result")
             assert len(requests) == len(calls) == 7
@@ -317,20 +353,43 @@ def check(browser):
             assert page.locator("body").get_attribute("data-person") == "0"
             assert page.locator("[data-action=next]").is_disabled()
             tap("style", '[data-style="instrument"]')
-            tap("next")
+            ask_consent(7)
             tap("consent")
             state("invite")
             assert page.locator("body").get_attribute("data-person") == "2"
             select_clip()
-            tap("next")
-            page.wait_for_selector("dialog[open] [data-action=consent]")
-            assert len(requests) == len(calls) == 7
+            ask_consent(7)
             tap("consent")
             state("result")
             assert len(requests) == len(calls) == 8
+            assert requests == [(url + "api/compose", [True] * 3)] * 8
             assert calls[-1] == (0, ["instrument", "polish", "polish"])
+            if not gemini:
+                # 模拟中转拒绝音频、乐谱残缺和服务重启，不允许降级到其他模型。
+                with patch.object(build.return_value, "open") as transport:
+                    transport.side_effect = HTTPError("", 400, "private", {}, BytesIO())
+                    tap("change")
+                    tap("next")
+                    state("failed")
+                    assert "Responses" in page.locator(".description").inner_text()
+                    assert transport.call_count == 1
+                    transport.side_effect = None
+                    transport.return_value = BytesIO(b'{"status":"incomplete"}')
+                    tap("retry")
+                    state("failed")
+                    assert "乐谱不完整" in page.locator(".description").inner_text()
+                    assert transport.call_count == 2
+                    server.route = "0" * 32
+                    tap("retry")
+                    state("failed")
+                    detail = page.locator(".description").inner_text()
+                    assert "已重启或变更" in detail, (detail, transport.call_count, len(requests))
+                    assert transport.call_count == 2
+                    tap("refresh")
+                    state("invite")
+                    assert not page.locator("[data-action=reset]").is_visible()
             assert not errors, errors
-            print(browser.version, "本机模拟云端作曲、盲听与选段流程通过", flush=True)
+            print(browser.version, "Gemini" if gemini else "Astra", "本机模拟云端作曲、盲听与选段流程通过", flush=True)
         finally:
             page.close()
             server.shutdown()
@@ -339,11 +398,12 @@ def check(browser):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--webkit", action="store_true")
+    parser.add_argument("--gemini", action="store_true", help="改用 Gemini 模拟传输，默认测试 Astra 中转")
     args = parser.parse_args()
     with sync_playwright() as pw:
         engine = (pw.webkit.launch() if args.webkit
                   else pw.chromium.launch(channel="chrome", args=["--use-fake-device-for-media-stream"]))
         try:
-            check(engine)
+            check(engine, gemini=args.gemini)
         finally:
             engine.close()

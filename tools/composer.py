@@ -1,4 +1,4 @@
-"""经授权的三段录音交给 Gemini 作曲，只向网页返回校验过的乐谱。"""
+"""经授权的三段录音交给指定模型作曲，只向网页返回校验过的乐谱。"""
 
 import json
 import re
@@ -102,13 +102,34 @@ def _accents(notes, count):
     return accents
 
 
-def _parse(body, takes):
+def _gemini_score(response):
+    candidate = response["candidates"][0]
+    if candidate["finishReason"] != "STOP":
+        raise CompositionError("invalid_score")
+    parts = candidate["content"]["parts"]
+    return json.loads("".join(p["text"] for p in parts if not p.get("thought")))
+
+
+def _astra_score(response):
+    if response["status"] != "completed" or response.get("error") or response.get("incomplete_details"):
+        raise CompositionError("invalid_score")
+    # 跳过推理条目，只接受一条完整的回答。拒答和额外工具调用都不作为乐谱。
+    message, = [item for item in response["output"] if item["type"] != "reasoning"]
+    if (message["type"] != "message" or message.get("status", "completed") != "completed"
+            or message.get("role", "assistant") != "assistant"):
+        raise CompositionError("invalid_score")
+    content, = message["content"]
+    if content["type"] != "output_text":
+        raise CompositionError("invalid_score")
+    wrapped = json.loads(content["text"])
+    if not isinstance(wrapped, dict) or set(wrapped) != {"result"}:
+        raise CompositionError("invalid_score")
+    return wrapped["result"]
+
+
+def _parse(body, takes, extract):
     try:
-        candidate = json.loads(body)["candidates"][0]
-        if candidate["finishReason"] != "STOP":
-            raise CompositionError("invalid_score")
-        parts = candidate["content"]["parts"]
-        score = json.loads("".join(p["text"] for p in parts if not p.get("thought")))
+        score = extract(json.loads(body))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
         raise CompositionError("invalid_score") from None
     if score == {"error": "unusable"}:
@@ -127,21 +148,29 @@ def _parse(body, takes):
     return score
 
 
-def compose(takes, target, *, api_key, model, timeout):
-    """调用一次模型。上游校验录音和同意状态，失败时留给用户选择是否重试。"""
-    if not api_key:
-        raise CompositionError("auth")
-    if not re.fullmatch(r"[a-zA-Z0-9._-]+", model):
-        raise CompositionError("unavailable")
-    parts = [{"text": f"第三人回应 target={target}。每段说明后紧跟本人的录音。"}]
+def _prompt(takes, target):
+    labels = [f"第三人回应 target={target}。每段说明后紧跟本人的录音。"]
     instructions = [_SYSTEM]
     for index, take in enumerate(takes):
         instructions.append(f"{index} 号声部选择 {_STYLES[take['style']]}")
         meta = {"part": index, "style": take["style"], "hits": take["hits"]}
-        parts.append({"text": json.dumps(meta, separators=(",", ":"))})
+        labels.append(json.dumps(meta, separators=(",", ":")))
+    return "\n".join(instructions), labels
+
+
+def compose(takes, target, *, api_key, model, timeout):
+    """调用一次 Gemini。上游校验录音和同意状态，失败时由用户选择是否重试。"""
+    if not api_key:
+        raise CompositionError("auth")
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", model):
+        raise CompositionError("unavailable")
+    instructions, labels = _prompt(takes, target)
+    parts = [{"text": labels[0]}]
+    for take, label in zip(takes, labels[1:]):
+        parts.append({"text": label})
         parts.append({"inlineData": {"mimeType": "audio/wav", "data": take["audio"]}})
     payload = {
-        "systemInstruction": {"parts": [{"text": "\n".join(instructions)}]},
+        "systemInstruction": {"parts": [{"text": instructions}]},
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"responseMimeType": "application/json", "responseJsonSchema": _SCHEMA,
                              "maxOutputTokens": 4096},
@@ -150,13 +179,44 @@ def compose(takes, target, *, api_key, model, timeout):
     if model == "gemini-3.6-flash":
         payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "LOW"}
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = _post(url, payload, {"x-goog-api-key": api_key}, timeout)
+    return _parse(body, takes, _gemini_score)
+
+
+def compose_astra(takes, target, *, api_key, model, timeout, base_url):
+    """使用服务端校验过的 Responses API 地址，不从浏览器请求读取配置。"""
+    if not api_key:
+        raise CompositionError("auth")
+    if not base_url.startswith("https://") or not re.fullmatch(r"[a-zA-Z0-9._:/-]+", model):
+        raise CompositionError("unavailable")
+    instructions, labels = _prompt(takes, target)
+    content = [{"type": "input_text", "text": labels[0]}]
+    for take, label in zip(takes, labels[1:]):
+        content.append({"type": "input_text", "text": label})
+        content.append({"type": "input_audio", "audio_url": "data:audio/wav;base64," + take["audio"]})
+    payload = {
+        "model": model,
+        "store": False,
+        "instructions": instructions + "\n最终 JSON 只包含 result 字段，其值为上述乐谱或不可用错误对象。",
+        "input": [{"role": "user", "content": content}],
+        "text": {"format": {"type": "json_schema", "name": "harmony", "strict": True,
+                            "schema": _object(result=_SCHEMA)}},
+    }
+    body = _post(base_url + "/responses", payload, {"Authorization": f"Bearer {api_key}"},
+                 timeout, unsupported=(400, 404, 422))
+    return _parse(body, takes, _astra_score)
+
+
+def _post(url, payload, headers, timeout, *, unsupported=()):
     request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode(),
-                      headers={"Content-Type": "application/json", "x-goog-api-key": api_key})
+                      headers={"Content-Type": "application/json", **headers})
     try:
         with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
             body = response.read(128 * 1024 + 1)
     except HTTPError as exc:
         exc.close()
+        if exc.code in unsupported:
+            raise CompositionError("unsupported") from None
         code = {401: "auth", 403: "auth", 429: "rate_limit", 408: "timeout", 504: "timeout"}
         raise CompositionError(code.get(exc.code, "unavailable")) from None
     except URLError as exc:
@@ -167,4 +227,4 @@ def compose(takes, target, *, api_key, model, timeout):
         raise CompositionError("unavailable") from None
     if len(body) > 128 * 1024:
         raise CompositionError("invalid_score")
-    return _parse(body, takes)
+    return body

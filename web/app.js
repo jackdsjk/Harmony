@@ -29,10 +29,10 @@
 
   const takes = [];
   let person = 0, target = 0, demo = false;
-  let configured = false, local = false, request, audition, track;
+  let service, local = false, request, audition, track;
   let sent = false;
   let selection, comparison;
-  const online = () => configured && !local && !demo;
+  const online = () => service && !local && !demo;
   let screen, song, capture, previousFocus;
   let playing = false, position = 0, frame, run = 0;
 
@@ -71,7 +71,7 @@
       selected ? secondary('edit', 'back', '调整第三段') : '';
     const upload = selected ? '<button class="link" data-action="audition">试听问答</button>' : demo ? '' :
       '<button class="link" data-action="file">选取音频</button>';
-    const mode = person || demo || takes.length ? '' : `<button class="mode" data-action="mode">${icon(online() ? 'shine' : 'headset')}${online() ? 'AI 作曲' : '本机试玩'} · ${configured ? '切换' : '如何启用 AI'}</button>`;
+    const mode = person || demo || takes.length ? '' : `<button class="mode" data-action="mode">${icon(online() ? 'shine' : 'headset')}${online() ? service.name + ' 作曲' : '本机试玩'} · ${service ? '切换' : '如何启用 AI'}</button>`;
     return mode + heading(...prompts[person]) + choices +
       `<div class="actions">${primary}<div class="extras">${extra}${upload}</div></div>`;
   }
@@ -105,8 +105,8 @@
     document.querySelector('[data-action="reset"]').hidden = !takes.some(Boolean) && next === 'invite';
     document.querySelector('#privacy').textContent = demo ? '合成示例 · 不使用麦克风或云端 AI' :
       !online() ? (sent ? '已切换本机音效 · 不再发送本轮录音' : '本机音效 · 不上传，清空或刷新即删除') :
-      next === 'result' ? 'Gemini 作曲 · 本机演奏' :
-      next === 'preview' ? '本机试听 · 三人同意后才发送至 Gemini' : 'AI 作曲 · 仅限成人，三人同意后发送录音';
+      next === 'result' ? `${service.name} 作曲 · 本机演奏` :
+      next === 'preview' ? `本机试听 · 三人同意后才发送给 ${service.name}` : 'AI 作曲 · 仅限成人，三人同意后发送录音';
     if (screen === 'invite') content = renderInvite();
     if (screen === 'preview') content = renderPreview();
     if (screen === 'result') {
@@ -427,24 +427,38 @@
   }
 
   function selectMode() {
-    if (!configured) {
+    if (!service) {
       dialog('启用 AI 作曲', `<p>本机版可以先录音、试音和接力。云端服务尚未连接。</p>
-        <p>在项目根目录的 .env 中设置 GEMINI_API_KEY，运行 <code>rtk python3 tools/server.py</code>，再打开服务显示的网址。</p>
+        <p>在项目根目录的 <code>.env</code> 填写 <code>ASTRA_BASE_URL</code> 和 <code>ASTRA_API_KEY</code>。中转需支持 Responses 音频输入和结构化输出。</p>
+        <p>用 <code>rtk python3 tools/server.py</code> 启动或重启服务，再打开服务显示的网址。</p>
         ${button('dismiss', 'check', '先在本机玩')}`);
       return;
     }
-    dialog('创作模式', `<p>AI 作曲由 Google Gemini 听取三段录音并写谱，网页按谱演奏。仅供成年人使用，每人试听后单独确认。</p>
+    dialog('创作模式', `<p>${service.name} 听取三段录音并写谱，网页按谱演奏。仅供成年人使用，每人试听后单独确认。</p>
+      <p>接收录音的服务为 <code>${service.host}</code>。</p>
       <p>本机试玩使用本机音效和固定编排，录音不会离开设备。示例也只在本机播放。</p>
-      ${button('online', 'shine', 'AI 作曲')}${secondary('local', 'headset', '只在本机玩')}`);
+      ${button('online', 'shine', service.name + ' 作曲')}${secondary('local', 'headset', '只在本机玩')}`);
+  }
+
+  function privacyNotice() {
+    if (service.provider === 'gemini') {
+      return `<p>Google 为安全审查保留数据 55 天。免费服务可能用于改进模型及人工审核。</p>
+        <p><a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer">服务条款</a> · <a href="https://ai.google.dev/gemini-api/docs/usage-policies" target="_blank" rel="noopener noreferrer">数据保留</a> · <a href="https://support.google.com/policies/troubleshooter/7575787" target="_blank" rel="noopener noreferrer">向 Google 申请移除</a></p>`;
+    }
+    if (service.host !== 'api.openai.com' && service.host !== 'api.openai.com:443') {
+      return '<p>这是第三方中转。中转和上游都可能保留录音，期限及删除方式取决于各自政策。请先核实，不确定可选本机试玩。</p>';
+    }
+    return `<p>本次请求关闭响应存储。OpenAI 默认可能保留安全监控日志最多 30 天，特殊情况除外。
+      <a href="https://developers.openai.com/api/docs/guides/your-data" target="_blank" rel="noopener noreferrer">数据政策</a></p>`;
   }
 
   function askConsent() {
     const take = takes[person];
     dialog(`${names[person]}的录音`, `
       <p class="take-info">${take.raw.duration.toFixed(1)} 秒 · ${styles[take.style]}</p>
-      <p>三人都同意后，Harmony 会将三段录音、声音特征、风格和接话选择一起交给 Google Gemini 谱曲。本轮重试或换人生成会再次发送。</p>
-      <p>本机不存档。清空可删除本机副本，无法撤回已发送的请求。Google 为安全审查保留数据 55 天。免费服务可能用于改进模型及人工审核，请勿提交个人信息或敏感内容。</p>
-      <p><a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noopener noreferrer">服务条款</a> · <a href="https://ai.google.dev/gemini-api/docs/usage-policies" target="_blank" rel="noopener noreferrer">数据保留</a> · <a href="https://support.google.com/policies/troubleshooter/7575787" target="_blank" rel="noopener noreferrer">向 Google 申请移除</a></p>
+      <p>三人都同意后，Harmony 会将三段原始声音片段、声音特征、风格和接话选择发送至 <code>${service.host}</code>，由 ${service.name} 谱曲。每次重新生成都会再次发送，可能产生费用。</p>
+      ${privacyNotice()}
+      <p>请勿提交个人信息或敏感内容。清空仅删除本机副本，已发送的请求无法撤回。</p>
       ${button('consent', 'check', person === 2 ? '已满 18 岁，同意并生成' : '已满 18 岁，同意并继续')}
       ${secondary('local', 'headset', '本轮只在本机玩')}`);
   }
@@ -456,12 +470,14 @@
           <li><b>2</b><div>挑个声音传给朋友<p>原声只供对照。选人声润色或八音盒，听听本机效果，传给下一位。</p></div></li>
           <li><b>3</b><div>选个人回应<p>第三位选好要接的人再录一段。合奏时先听三段独奏，再听两人的问答。</p></div></li>
         </ol>
-        <p>${online() ? '所有人同意后，Gemini 会根据录音作曲。' : '当前只用本机音效和固定编排。'}合奏时点名字独听，点「静音」做对照。右上角可撤回一段或清空本轮。</p>
+        <p>${online() ? '所有人同意后，' + service.name + ' 会根据录音作曲。' : '当前只用本机音效和固定编排。'}合奏时点名字独听，点「静音」做对照。右上角可撤回一段或清空本轮。</p>
         ${button('dismiss', 'check', '知道了')}`);
   }
 
   const errors = {
-    unconfigured: '请检查本机服务的 Gemini 密钥。',
+    unconfigured: '请检查服务端密钥，重启服务后刷新网页。',
+    changed: '作曲服务已重启或变更。请刷新页面，重新录制并确认接收方。',
+    unsupported: '请检查模型 ID 和中转地址，确认支持 Responses 音频输入与结构化输出。',
     auth: '模型未授权，请检查服务端密钥和模型权限。',
     unusable: '有一段声音无法辨认，请重录后再试。',
     consent: '三位都需要确认本轮录音许可。',
@@ -478,11 +494,11 @@
     request = session;
     sent = true;
     song = null;
-    show('generating', heading('正在谱曲…', `Gemini 在听三段声音，第三位将回应${names[target]}。`) +
+    show('generating', heading('正在谱曲…', `${service.name} 在听三段声音，第三位将回应${names[target]}。`) +
       `<div class="actions">${secondary('cancel', 'close', '停止等待')}</div>`);
     const timer = setTimeout(() => session.abort(), 45000);
     try {
-      const composition = await cloud.compose(takes, target, session.signal);
+      const composition = await cloud.compose(takes, target, session.signal, service);
       if (session !== request) return;
       if (session.signal.aborted) throw Error('timeout');
       song = score.render(takes, target, composition);
@@ -492,8 +508,11 @@
     } catch (error) {
       if (request !== session) return;
       const message = session.signal.aborted ? errors.timeout : errors[error.message];
+      const stale = ['changed', 'unconfigured'].includes(error.message);
+      const options = stale ? button('refresh', 'again', '清空并刷新') :
+        button('retry', 'again', '重新生成') + secondary('edit', 'back', '调整第三段');
       show('failed', heading('这次没生成', message || '暂时连不上作曲服务，录音还在本机。') +
-        `<div class="actions">${button('retry', 'again', '重新生成')}${secondary('edit', 'back', '调整第三段')}</div>`);
+        `<div class="actions">${options}</div>`);
     } finally {
       clearTimeout(timer);
       if (session === request) request = null;
@@ -681,6 +700,7 @@
         advance();
         break;
       case 'retry': generate(); break;
+      case 'refresh': reset(); location.reload(); break;
       case 'audition': auditionPair(); break;
       case 'mix':
       case 'solo':
@@ -738,8 +758,8 @@
     }
   });
   window.addEventListener('pagehide', reset);
-  cloud.configured().then(enabled => {
-    configured = enabled;
+  cloud.status().then(current => {
+    service = current;
     show('invite', '', false);
   });
 })();
