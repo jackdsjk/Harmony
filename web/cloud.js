@@ -53,6 +53,12 @@
     return btoa(data);
   }
 
+  // 音高和力度曲线、候选音色选择只供本机演奏。只复制服务端所需的音符字段。
+  function hitMetadata(hits, style) {
+    return hits.map(({ ms, midi, level, voice }) =>
+      style === 'band' ? { ms, midi, level, voice } : { ms, midi, level });
+  }
+
   async function compose(takes, target, signal, service) {
     if (!service || takes.length !== 3 ||
         ![0, 1, 2].every(i => takes[i]?.consent === true && ['polish', 'instrument', 'band'].includes(takes[i].style))) {
@@ -63,7 +69,7 @@
       if (!(clean instanceof AudioBuffer) || !(raw instanceof AudioBuffer) ||
           takes.some(take => take.raw === clean) || clean.numberOfChannels !== 1 ||
           clean.sampleRate !== raw.sampleRate || clean.length !== raw.length) throw Error('input');
-      return { clean, style, hits, consent };
+      return { clean, style, hits: hitMetadata(hits, style), consent };
     });
     const clips = await Promise.all(selected.map(async ({ clean, ...metadata }) =>
       ({ ...metadata, audio: await encode(clean) })));
@@ -80,5 +86,5 @@
     return result.score;
   }
 
-  window.HarmonyCloud = { status, compose };
+  window.HarmonyCloud = { status, compose, hitMetadata };
 })();

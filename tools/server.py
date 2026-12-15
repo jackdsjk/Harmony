@@ -24,7 +24,7 @@ MODEL = "gemini-3.6-flash"
 ASTRA_MODEL = "gpt-6.3-astra"
 STATIC = {"index.html", "style.css", "app.js", "sounds.js", "microphone.js",
           "pitchy.js", "denoise.js", "timbre.js", "retune.js", "backing.js", "score.js", "cloud.js",
-          "kit.js", "recognize.js"}
+          "profile.js", "match.js", "kit.js", "recognize.js"}
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
 
 

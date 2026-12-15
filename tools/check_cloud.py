@@ -23,16 +23,19 @@ def synthetic_bank():
     """只在测试进程内合成不同音高的短音，沿用真实接口的 WAV 解码和选音过程。"""
     bank = {}
     rate = 44100
-    for voice, pitches in [("kick", [36]), ("snare", [38]), ("hat", [42]),
+    # 同一 MIDI 鼓键下有不同基频、泛音和衰减，用于比较逐音匹配及手动改选。
+    kicks = [(48, 4, .02), (84, 12, .14), (133, 21, .38)]
+    for voice, pitches in [("kick", [36] * len(kicks)), ("snare", [38]), ("hat", [42]),
                            ("marimba", [72, 83]), ("piano", [48, 60])]:
         bank[voice] = []
-        for midi in pitches:
-            hz = 440 * 2 ** ((midi - 69) / 12)
+        for index, midi in enumerate(pitches):
+            hz, decay, overtone = kicks[index] if voice == "kick" else (440 * 2 ** ((midi - 69) / 12), 15, 0)
             buf = BytesIO()
             with wave.open(buf, "wb") as wav:
                 wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
                 wav.writeframes(b"".join(struct.pack("<h", round(
-                    26000 * math.sin(2 * math.pi * hz * i / rate) * math.exp(-15 * i / rate)
+                    22000 * (math.sin(2 * math.pi * hz * i / rate) + overtone * math.sin(6 * math.pi * hz * i / rate))
+                    * math.exp(-decay * i / rate)
                 )) for i in range(rate // 2)))
             bank[voice].append({"midi": midi, "wav": base64.b64encode(buf.getvalue()).decode("ascii")})
     return bank
@@ -91,6 +94,13 @@ def check(browser, *, gemini=False):
     relay = "https://relay.example/v1"
     config = {} if gemini else {"provider": "astra", "model": "gpt-6.3-astra", "base_url": relay}
 
+    def validate_hits(take):
+        # 曲线、采样候选和手动选择均属于本机演奏，网页和模型请求都应只附带原有字段。
+        allowed = {"ms", "midi", "level"}
+        if take["style"] == "band":
+            allowed.add("voice")
+        assert take["hits"] and all(set(hit) == allowed for hit in take["hits"])
+
     def model_reply(request, *, timeout):
         # 拦截最终传输，保留服务端真实的音频封装、提示词、请求构造和响应校验。
         payload = json.loads(request.data)
@@ -120,6 +130,7 @@ def check(browser, *, gemini=False):
         assert ("动次打次" in instructions) == bool(band)
         fingerprints = []
         for i, take in enumerate(takes):
+            validate_hits(take)
             style = {"polish": "人声润色", "instrument": "乐器化", "band": "真实乐器"}[take["style"]]
             assert f"{i} 号声部选择 {style}" in instructions
             clip = parts[2 * i + 2]
@@ -154,14 +165,12 @@ def check(browser, *, gemini=False):
             assert len(hits) == 4 and hits[1]["level"] > hits[-1]["level"], hits
             assert [hit["voice"] for hit in hits] == ["kick", "hat", "snare", "hat"]
             assert "hits.voice" in instructions
-            for take in takes:
-                assert all(("voice" in hit) == (take["style"] == "band") for hit in take["hits"])
             assert all(abs(h["ms"] - ms) <= 30 for h, ms in zip(hits, (100, 400, 830, 1130)))
             for part in score["parts"]:
                 for note in part["notes"]:
                     note["voice"] = "piano" if part["kind"] == "sung" else "marimba"
             score["parts"][band[0]].update(kind="speech", notes=[
-                {"step": i * 4, "midi": 60, "velocity": level, "source": 0, "voice": voice}
+                {"step": i * 4, "midi": 60, "velocity": level, "source": i, "voice": voice}
                 for i, (voice, level) in enumerate([("kick", 98), ("hat", 42), ("snare", 86), ("hat", 38)])
             ])
         if gemini:
@@ -191,7 +200,12 @@ def check(browser, *, gemini=False):
                 errors.append("意外的外部请求")
                 return route.abort()
             if req.method == "POST":
-                requests.append((req.url, [t.get("consent") is True for t in req.post_data_json["takes"]]))
+                assert req.url == url + "api/compose"
+                takes = req.post_data_json["takes"]
+                for take in takes:
+                    assert set(take) == {"audio", "style", "hits", "consent"}
+                    validate_hits(take)
+                requests.append((req.url, [t.get("consent") is True for t in takes]))
             route.continue_()
 
         def state(screen):
@@ -200,6 +214,77 @@ def check(browser, *, gemini=False):
 
         def tap(action, suffix=""):
             page.locator(f'[data-action="{action}"]{suffix}').tap()
+
+        def check_inspection():
+            # 跟踪真实播放器收到的数值摘要，不保留录音、输出波形或候选选择。
+            page.evaluate("""() => {
+                const play = HarmonySound.play;
+                window.heard = [];
+                window.restorePlay = () => {
+                    HarmonySound.play = play;
+                    delete window.heard;
+                    delete window.restorePlay;
+                };
+                HarmonySound.play = (buffer, offset) => {
+                    const pcm = buffer.getChannelData(0);
+                    let energy = 0;
+                    for (const x of pcm) energy += x * x;
+                    heard.push([buffer.duration, energy]);
+                    return play(buffer, offset);
+                };
+            }""")
+            tap("inspect")
+            dialog = page.locator("dialog[open]")
+            dialog.wait_for()
+            assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth+1")
+            assert dialog.locator("[data-action=hit]").count() == 4
+
+            def selected(action):
+                return dialog.locator(f"[data-action={action}][aria-pressed=true]").get_attribute("data-id")
+
+            def hear(action, choice):
+                count = page.evaluate("heard.length")
+                tap(action, f'[data-id="{choice}"]')
+                assert page.evaluate("heard.length") == count + 1
+                duration, energy = page.evaluate("heard.at(-1)")
+                assert 0 < duration < 1 and energy > 0
+                return energy
+
+            assert selected("hit") == "0" and selected("variant") == "auto"
+            original = hear("sample", 0)
+            replay = hear("sample", 1)
+            assert original != replay
+            choices = dialog.locator('[data-action=variant]:not([data-id="auto"])').evaluate_all(
+                "els => els.map(el => el.dataset.id)")
+            assert len(set(choices)) >= 2
+            first = hear("variant", choices[0])
+            second = hear("variant", choices[1])
+            assert first != second and selected("variant") == choices[1]
+            tap("hit", '[data-id="1"]')
+            assert selected("hit") == "1"
+            tap("hit", '[data-id="0"]')
+            assert selected("variant") == choices[1]
+            assert hear("variant", "auto") == replay
+            assert selected("variant") == "auto"
+            assert hear("variant", choices[1]) == second
+            dialog.evaluate("""el => {
+                window.closedDialog = new Promise(done => el.addEventListener('close', () => done(), {once: true}));
+            }""")
+            page.keyboard.press("Escape")
+            dialog.wait_for(state="hidden")
+            assert page.evaluate("""async () => {
+                await closedDialog;
+                delete window.closedDialog;
+                restorePlay();
+                return HarmonySound.peaks(8).length === 0;
+            }""")
+            tap("inspect")
+            dialog.wait_for()
+            assert selected("variant") == choices[1]
+            dialog.locator("[data-action=dismiss]").first.tap()
+            dialog.wait_for(state="hidden")
+            state("preview")
+            assert page.evaluate("localStorage.length === 0 && sessionStorage.length === 0")
 
         def ask_consent(previous):
             tap("next")
@@ -585,6 +670,8 @@ def check(browser, *, gemini=False):
                     detail = page.locator(".description").inner_text()
                     assert "底鼓 · 闭镲 · 军鼓 · 闭镲" in detail, detail
                     assert page.evaluate("document.documentElement.scrollHeight <= innerHeight+1")
+                    check_inspection()
+                    assert len(requests) == len(calls) == 9 and load_bank.call_count == initial + 2
                     tap("style", '[data-style="raw"]')
                     assert page.locator("[data-action=next]").is_disabled()
                     tap("style", '[data-style="band"]')
@@ -634,7 +721,7 @@ def check(browser, *, gemini=False):
                     state("invite")
                     assert not page.locator("[data-action=reset]").is_visible()
             assert not errors, errors
-            print(browser.version, "Gemini" if gemini else "Astra", "降噪上传、模拟作曲、盲听与选段流程通过", flush=True)
+            print(browser.version, "Gemini" if gemini else "Astra", "逐音对照、切换候选、降噪上传、模拟作曲、盲听与选段通过", flush=True)
         finally:
             page.close()
             server.shutdown()

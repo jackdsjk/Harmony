@@ -15,7 +15,7 @@ global.AudioBuffer = class {
   }
 };
 
-const roots = { kick: [36], snare: [38], hat: [42], piano: [48, 60], marimba: [72, 83] };
+const roots = { kick: [36, 36, 36], snare: [38], hat: [42], piano: [48, 60], marimba: [72, 83] };
 const drumHz = { kick: 90, snare: 560, hat: 2310 };
 const pitch = midi => 440 * 2 ** ((midi - 69) / 12);
 function tone(rate, hz, duration) {
@@ -36,21 +36,35 @@ global.fetch = async (url, options) => {
   if (requests === 1) return { ok: false };
   const bank = {};
   for (const [voice, keys] of Object.entries(roots)) {
-    bank[voice] = keys.map(midi => ({ midi, wav: btoa(String.fromCharCode(midi)) }));
+    bank[voice] = keys.map((midi, i) => ({ midi, wav: btoa(String.fromCharCode(midi, i)) }));
   }
   if (requests === 2) delete bank.hat;
   return { ok: true, json: async () => bank };
 };
 global.OfflineAudioContext = class {
   async decodeAudioData(data) {
-    const midi = new Uint8Array(data)[0];
+    const [midi, index] = new Uint8Array(data);
     const voice = Object.keys(roots).find(key => roots[key].includes(midi));
     assert.ok(voice);
+    if (voice === 'kick' && index) {
+      const hz = index === 1 ? 60 : 150;
+      const sound = tone(44100, hz, index === 1 ? .75 : .16);
+      for (let i = 0; i < sound.length; i++) {
+        const t = i / 44100;
+        sound.samples[i] = (sound.samples[i] + .04 * index * Math.sin(4 * Math.PI * hz * t)) *
+          Math.exp(-t * 2 / sound.duration);
+      }
+      return sound;
+    }
     return tone(44100, drumHz[voice] ?? pitch(midi), .2);
   }
 };
 require('../web/pitchy.js');
 require('../web/timbre.js');
+require('../web/denoise.js');
+require('../web/recognize.js');
+require('../web/profile.js');
+require('../web/match.js');
 require('../web/kit.js');
 require('../web/backing.js');
 require('../web/score.js');
@@ -159,10 +173,108 @@ function render() {
   checkNote(delayed, 5.1, drumHz.kick);
 }
 
+// 三个同类起音。低而长、轻而短，以及一个向下滑的鼓音，中间刻意留不等长的停顿。
+function drumTake(rate) {
+  const raw = tone(rate, 0, 2);
+  raw.samples.fill(0);
+  for (const [at, from, to, duration, level] of [
+    [.08, 60, 60, .62, .45], [.91, 150, 150, .15, .21], [1.22, 162, 82, .48, .32]
+  ]) {
+    for (let i = 0; i < duration * rate; i++) {
+      const t = i / rate, cycles = from * t + .5 * (to - from) * t * t / duration;
+      raw.samples[Math.round(at * rate) + i] = level * Math.exp(-2 * t / duration) * Math.sin(2 * Math.PI * cycles);
+    }
+  }
+  const clean = HarmonyDenoise.clean(raw);
+  const events = HarmonyRecognize.analyze(clean);
+  const hits = events.map(({ ms, level, midi, voice }) => ({ ms, level, midi, voice }));
+  return { style: 'band', clean, events, hits };
+}
+
+function interval(buffer, at, seconds) {
+  const rate = buffer.sampleRate;
+  return buffer.samples.subarray(Math.round(at * rate), Math.round((at + seconds) * rate));
+}
+
+function expressive(rate) {
+  const { events } = drumTake(rate);
+  const [low, high, glide] = events;
+  assert.deepEqual(events.map(e => e.voice), ['kick', 'kick', 'kick']);
+  assert.equal(HarmonyKit.options(low)[0].id, 1);
+  assert.equal(HarmonyKit.options(high)[0].id, 2);
+  const render = e => HarmonyKit.preview(rate, [e]);
+  const preview = HarmonyKit.preview(rate, events);
+  for (const [event, length] of [[low, .62], [high, .15], [glide, .48]]) {
+    const result = render(event);
+    assert.ok(Math.abs(result.duration - length) < .018);
+    const at = (event.ms - low.ms) / 1000;
+    const heard = interval(preview, at, result.duration - .005);
+    assert.deepEqual(heard, result.samples.subarray(0, heard.length));
+    assert.ok(result.samples.every(x => Math.abs(x) < 1));
+  }
+  const freq = (b, at, seconds) => HarmonyProfile.measure(interval(b, at, seconds), rate).hz;
+  assert.ok(Math.abs(freq(preview, .05, .25) - 60) < 2);
+  assert.ok(Math.abs(freq(preview, .85, .1) - 150) < 3);
+  assert.ok(freq(render(glide), .04, .09) > 135);
+  assert.ok(freq(render(glide), .34, .09) < 110 && freq(render(glide), .34, .09) > 85);
+  const peak = a => a.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+  assert.ok(peak(render(low).samples) > peak(render(high).samples));
+  assert.ok(peak(interval(render(low), .04, .12)) > 2 * peak(interval(render(low), .45, .12)));
+  assert.equal(peak(interval(preview, .66, .14)), 0);
+  assert.notDeepEqual(render({ ...low, choice: 0 }).samples, render(low).samples);
+  // 音高与时长独立，强制选短源重放长音仍有尾声。闭镲不跟随元音基频变调。
+  const extended = render({ ...low, choice: 2 });
+  assert.ok(peak(interval(extended, .51, .05)) > .03);
+  const air = { ...glide, voice: 'hat' };
+  assert.deepEqual(render(air).samples, render({ ...air, profile: { ...air.profile, hz: 0 } }).samples);
+  const hum = { ...high, midi: 50, voice: 'piano' };
+  assert.ok(Math.abs(freq(render(hum), .02, .1) - 150) < 2);
+}
+
+function ensemble() {
+  const take = drumTake(16000);
+  const takes = [take, take, take];
+  const notes = take.hits.map(({ level, voice }, i) => ({
+    voice, midi: 60, velocity: level, source: i, step: i * 4
+  }));
+  const score = { groove: 'swing', parts: takes.map(() => ({ notes, decay: 50, brightness: 55 })),
+    chords: Array.from({ length: 8 }, () => ({ root: 48, mood: 'major' })) };
+  const before = JSON.stringify(score);
+  const mixed = HarmonyScore.render(takes, 0, score);
+  const local = HarmonyScore.local(takes, 0);
+  assert.equal(JSON.stringify(score), before);
+  assert.equal(mixed.mix.duration, 19.2);
+  assert.deepEqual(mixed.stems[0].samples, local.stems[0].samples);
+  const silent = (b, t, length = .04) => interval(b, t, length).every(v => v === 0);
+  for (const [i, at, scale] of [[0, 0, 1], [0, 7.2, .5], [1, 8.4, .5], [0, 9.6, 1], [2, 12, 1], [1, 14.4, 1]]) {
+    const track = mixed.stems[i];
+    assert.equal(silent(track, at + .84 * scale), false);
+    assert.equal(silent(track, at + .73 * scale, .03), true);
+  }
+  assert.equal(silent(mixed.stems[0], 16.8, 1.8), true);
+  assert.equal(silent(mixed.stems[0], 18.6), false);
+  const changed = takes.map(t => ({ ...t, clean: tone(16000, 423, 2) }));
+  assert.deepEqual(mixed.mix.samples, HarmonyScore.render(changed, 0, score).mix.samples);
+  assert.deepEqual(HarmonyScore.preview(takes, 0, 2).samples, HarmonyScore.preview(changed, 0, 2).samples);
+  const selected = { ...take, events: take.events.map((e, i) => i ? e : { ...e, choice: 0 }) };
+  const alt = HarmonyScore.render([selected, take, take], 0, score);
+  assert.notDeepEqual(mixed.stems[0].samples, alt.stems[0].samples);
+  assert.deepEqual(mixed.stems[1].samples, alt.stems[1].samples);
+  // 模型改变来源顺序时采用谱面落点，首声引用短促高音，次声引用长低音。
+  const edited = structuredClone(score);
+  edited.parts[0].notes = [{ ...notes[0], source: 1 }, { ...notes[1], source: 0 }];
+  const track = HarmonyScore.render(takes, 0, edited).stems[0];
+  assert.ok(Math.abs(HarmonyProfile.measure(interval(track, .015, .12), 16000).hz - 150) < 3);
+  assert.equal(silent(track, .25, .35), true);
+  assert.ok(Math.abs(HarmonyProfile.measure(interval(track, .64, .3), 16000).hz - 60) < 2);
+}
+
 load().then(() => {
   for (const rate of [16000, 44100, 48000]) preview(rate);
   render();
-  console.log('音源并发与重试、试听时机、重音、变序、音高、单击、合奏换谱和原录音隔离通过');
+  for (const rate of [16000, 44100, 48000]) expressive(rate);
+  ensemble();
+  console.log('音源重试、同类检索、单击、滑音、长短强弱、手选音色、合奏与问答时机、换谱和原录音隔离通过');
 }).catch(error => {
   console.error(error);
   process.exitCode = 1;

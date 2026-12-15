@@ -97,7 +97,9 @@
     if (served && !demo) options.unshift(['band', 'drum']);
     return heading(['第一声有了！', '接得漂亮！', '三人到齐啦！'][person], tips[selected]) +
       `<div class="styles" role="group" aria-label="演奏风格">${controls(options)}</div>` + player() +
-      `<div class="references" role="group" aria-label="录音对照">对照试听${controls([['raw', 'mic'], ['clean', 'clean']])}</div>` +
+      `<div class="references" role="group" aria-label="录音对照"><span>对照试听</span>
+        <button data-action="inspect" aria-haspopup="dialog" hidden>逐音对照</button>
+        ${controls([['raw', 'mic'], ['clean', 'clean']])}</div>` +
       `<div class="actions">${person === 2 ? (online() ? button('next', 'shine', '生成合奏') : button('next', 'play', '一起听')) : button('next', 'arrow', '传给朋友')}
        <div class="extras">${secondary('discard', 'again', demo ? '再试一次' : '删除并重录')}
          <button class="link" data-action="audition">${person ? '试听问答' : '试听两小节'}</button>
@@ -171,6 +173,9 @@
     if (take.style !== 'band') return tips[take.style];
     const pitch = n => ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'][n % 12] + (Math.floor(n / 12) - 1);
     const events = take.events;
+    if (events.length > 1 && events.every(e => e.voice === 'kick' && e.profile.hz)) {
+      return '底鼓 · ' + events.map(e => Math.round(e.profile.hz)).join(' → ') + ' Hz';
+    }
     const same = events.every(e => e.voice === events[0].voice && e.midi);
     const label = same ? kit.names[events[0].voice] + ' ' + events.map(e => pitch(e.midi)).join(' · ') :
       events.map(e => kit.names[e.voice]).join(' · ');
@@ -190,7 +195,7 @@
     panel.querySelectorAll('[data-style]').forEach(b => b.setAttribute('aria-pressed', b.dataset.style === style));
     if (style === 'band') {
       take.events ??= window.HarmonyRecognize.analyze(take.clean, take.toneHits);
-      take.hits = take.events;
+      take.hits = cloud.hitMetadata(take.events, style);
       if (!kit.ready()) {
         previewControls();
         panel.querySelector('.description').textContent = tips.band;
@@ -241,6 +246,9 @@
   function previewControls() {
     const style = takes[person].style;
     const unavailable = style === 'band' && !takes[person].band;
+    const inspectable = style === 'band' && !unavailable;
+    panel.querySelector('.references span').hidden = inspectable;
+    panel.querySelector('[data-action="inspect"]').hidden = !inspectable;
     panel.querySelector('[data-action="listen"]').disabled = unavailable;
     for (const button of panel.querySelectorAll('[data-action="next"],[data-action="audition"]')) {
       button.disabled = unavailable || !isStyle(style);
@@ -558,7 +566,7 @@
           <li><b>2</b><div>让杯子唱出来<p>第二位轻敲一下杯子。听到清晰的旋律和余响时，杯声会接着唱。敲多下就跟着节奏接。可以换风格或听原声对照。</p></div></li>
           <li><b>3</b><div>选个人回应<p>第三位选好要接的人再录一段。合奏时先听三段独奏，再听两人的问答。</p></div></li>
         </ol>
-        <p>${served ? '自己录音默认用「真乐器」，首次联网加载实录音源，不上传录音。' : '用本机服务打开网页可使用「真乐器」。'}真乐器按识别出的音符演奏，听不到原声。人声润色和八音盒会用到处理后的录音。</p>
+        <p>${served ? '自己录音默认用「真乐器」，首次联网加载实录音源，不上传录音。点「逐音对照」可以单独听每一声，换个音色。' : '用本机服务打开网页可使用「真乐器」。'}真乐器按识别出的音符演奏，听不到原声。人声润色和八音盒会用到处理后的录音。</p>
         <p>${online() ? '所有人同意后，' + service.name + ' 会根据录音作曲。' : '当前只用本机音效和固定编排。'}合奏时点名字独听，点「静音」做对照。右上角可撤回一段或清空本轮。</p>
         ${button('dismiss', 'check', '知道了')}`);
   }
@@ -654,12 +662,77 @@
     }
   }
 
+  function sampleButtons(labels) {
+    return `<div class="choices samples">${labels.map((label, id) =>
+      `<button data-action="sample" data-id="${id}" aria-pressed="false">${icon('play')}${label}</button>`).join('')}
+    </div>`;
+  }
+
+  function inspect() {
+    const { events } = takes[person];
+    dialog('逐音对照', `
+      <div class="hit-list" role="group" aria-label="选择一声">${events.map(({ voice }, id) =>
+        `<button data-action="hit" data-id="${id}">${id + 1} ${kit.names[voice]}</button>`).join('')}</div>
+      <p class="hit-info" role="status"></p>
+      ${sampleButtons(['听原声', '听乐器'])}
+      <p class="match-info"></p>
+      <div class="variants" role="group" aria-label="切换这一声的音色"></div>
+      <p>点选试听，同一乐器沿用所选音色。</p>`);
+    selectHit(0);
+  }
+
+  function selectHit(index) {
+    stopSample();
+    const { raw, events } = takes[person];
+    const event = events[index];
+    const { ms, profile, voice } = event;
+    // 只在对照时裁出这一声的原始录音。乐器重演只读分析结果。
+    const rate = raw.sampleRate;
+    const start = Math.max(0, Math.round(rate * (ms / 1000 - .008)));
+    const end = Math.min(raw.duration, ms / 1000 + profile.duration, (events[index + 1]?.ms ?? Infinity) / 1000);
+    const original = new AudioBuffer({ numberOfChannels: 1, sampleRate: rate,
+      length: Math.max(1, Math.round(rate * end) - start) });
+    original.copyToChannel(raw.getChannelData(0).subarray(start, start + original.length), 0);
+    comparison = { hit: index, tracks: [original, kit.preview(rate, [event])], active: null };
+    for (const b of modal.querySelectorAll('[data-action="hit"]')) {
+      b.setAttribute('aria-pressed', Number(b.dataset.id) === index);
+    }
+    const hz = profile.hz && voice !== 'hat' && voice !== 'snare' ? ` · 约 ${Math.round(profile.hz)} Hz` : '';
+    modal.querySelector('.hit-info').textContent =
+      `第 ${index + 1} 声 · ${Math.round(profile.duration * 1000)} 毫秒${hz}`;
+    const options = kit.options(event);
+    const name = id => kit.names[voice] + ' ' + (id + 1);
+    modal.querySelector('.match-info').textContent = `按相似度排列 · 推荐${name(options[0].id)}`;
+    modal.querySelector('.variants').innerHTML =
+      '<button data-action="variant" data-id="auto">自动匹配</button>' +
+      options.map(({ id }) => `<button data-action="variant" data-id="${id}">${name(id)}</button>`).join('');
+    markVariant(event);
+  }
+
+  function markVariant(event) {
+    for (const b of modal.querySelectorAll('[data-action="variant"]')) {
+      b.setAttribute('aria-pressed', b.dataset.id === String(event.choice ?? 'auto'));
+    }
+  }
+
+  function chooseVariant(id) {
+    stopSample();
+    const take = takes[person];
+    const event = take.events[comparison.hit];
+    if (id === 'auto') delete event.choice;
+    else event.choice = Number(id);
+    markVariant(event);
+    take.band = null;
+    take.confirmed = take.consent = false;
+    selectStyle('band', false);
+    comparison.tracks[1] = kit.preview(take.clean.sampleRate, [event]);
+    sample(modal.querySelector('[data-action="sample"][data-id="1"]'));
+  }
+
   function compare() {
     dialog('哪一版更好听？', `
       <p>用同一组录音做了两版。播放顺序随机，听完选出你喜欢的一版。</p>
-      <div class="choices samples">${['A','B'].map((name, id) =>
-        `<button data-action="sample" data-id="${id}" aria-pressed="false">${icon('play')}听 ${name}</button>`).join('')}
-      </div>
+      ${sampleButtons(['听 A', '听 B'])}
       <div class="remove votes">${['喜欢 A','喜欢 B','差不多'].map((label, id) =>
         `<button data-action="vote" data-id="${id}" disabled>${label}</button>`).join('')}</div>
       <p class="verdict" role="status" hidden></p>
@@ -682,6 +755,7 @@
 
   function endComparison() {
     stopSample();
+    if (comparison?.hit != null) modal.replaceChildren();
     comparison = null;
   }
 
@@ -704,8 +778,8 @@
       return;
     }
     if (comparison !== pair || pair.active !== id) return;
-    pair.heard.add(id);
-    if (pair.heard.size === 2 && modal.querySelector('.verdict').hidden) {
+    pair.heard?.add(id);
+    if (pair.heard?.size === 2 && modal.querySelector('.verdict').hidden) {
       modal.querySelectorAll('[data-action="vote"]').forEach(button => button.disabled = false);
     }
     function tick() {
@@ -759,6 +833,9 @@
         show('preview', '', true, true);
         break;
       case 'compare': compare(); break;
+      case 'inspect': inspect(); break;
+      case 'hit': selectHit(Number(b.dataset.id)); break;
+      case 'variant': chooseVariant(b.dataset.id); break;
       case 'sample': sample(b); break;
       case 'vote': vote(Number(b.dataset.id)); break;
       case 'mode': selectMode(); break;
@@ -839,6 +916,7 @@
       case 'restart': reset(); break;
     }
   });
+  modal.addEventListener('cancel', stopSample);
   modal.addEventListener('close', () => {
     if (!modal.open) endComparison();
     if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });

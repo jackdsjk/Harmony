@@ -134,25 +134,25 @@
     const center = (Math.max(...pitches) + Math.min(...pitches)) / 2;
     const shift = 12 * Math.round((Math.min(92, ring) - center) / 12);
     const notes = lead.notes.map(({ step, midi, velocity }) =>
-      ({ step, midi: midi + shift, velocity, source: 0, voice: reply.notes[0].voice }));
+      ({ ...reply.notes[0], step, midi: midi + shift, velocity, source: 0 }));
     return { ...reply, notes, melody: true };
   }
 
   function phrase(rate, grains, instrument, part, groove, rhythm = part.notes, duration = bar) {
     const result = new Float32Array(Math.round(rate * duration));
-    const offset = step => Math.round(rate * duration / bar *
-      (step * .15 + (groove === 'swing' && step % 2 ? .04 : 0)));
+    const offset = ({ step, at }) => Math.round(rate * duration / bar *
+      (at ?? (step * .15 + (groove === 'swing' && step % 2 ? .04 : 0))));
     const spoken = !instrument && part.kind === 'speech';
-    if (spoken) speak(result, rate, grains, offset(rhythm[0].step));
+    if (spoken) speak(result, rate, grains, offset(rhythm[0]));
     // 不颠倒润色人声的咬字顺序。第三人的素材不够时延用相邻音头，避免句尾跳回句首。
     const sources = part.notes.map(note => note.source);
     if (!instrument) sources.sort((a, b) => a - b);
-    rhythm.forEach(({ step, velocity }, n) => {
+    rhythm.forEach(({ velocity }, n) => {
       // 问答处沿用起句的重音和落点，音头索引始终属于当前演奏者。
       const index = Math.floor(n * part.notes.length / rhythm.length);
       const note = part.notes[index];
-      const start = offset(step);
-      const end = offset(rhythm[n + 1]?.step ?? 16);
+      const start = offset(rhythm[n]);
+      const end = rhythm[n + 1] ? offset(rhythm[n + 1]) : result.length;
       const count = Math.min(end - start, Math.round(rate * (0.34 + .014 * part.decay)));
       const level = .18 + .006 * Math.sqrt(note.velocity * velocity);
       const angle = tau * hz(note.midi);
@@ -212,6 +212,25 @@
     return new AudioBuffer({ sampleRate: rate, length: Math.round(bars * bar * rate), numberOfChannels: 1 });
   }
 
+  // 只在演奏时按 source 取回本机特征，云端乐谱和上传音头均不持有曲线或选样信息。
+  function expressive(part, events) {
+    if (!events?.length || !events[0].profile) return part;
+    const direct = part.notes.length === events.length && part.notes.every((n, i) => n.source === i);
+    const start = part.notes[0].step * .15;
+    const span = (events.at(-1).ms - events[0].ms) / 1000;
+    const length = span + Math.max(.12, events.at(-1).profile.duration);
+    const scale = Math.min(1, (bar - start) / length);
+    const notes = part.notes.map(note => {
+      const event = events[note.source];
+      const same = event.voice === note.voice;
+      // 逐击重演保留弹性节奏。发展、补拍或换序时听从模型的拍点。
+      const at = direct ? start + (event.ms - events[0].ms) / 1000 * scale : undefined;
+      return { ...note, at, scale: direct ? scale : 1, profile: event.profile, original: same ? event.midi : 0,
+        choice: same ? event.choice : undefined, velocity: Math.sqrt(note.velocity * event.level) };
+    });
+    return { ...part, notes };
+  }
+
   // 仅供本机试听与示例，不参与云端合奏。按起音落在最近的十六分音符上。
   function localPart(hits, events) {
     const span = Math.max(2100, hits.at(-1).ms - hits[0].ms);
@@ -262,7 +281,8 @@
     const strike = pair.some(t => t.style === 'band') ? window.HarmonyKit.strike : null;
     let lead, reply;
     for (const [i, take] of pair.entries()) {
-      const part = localPart(take.hits, take.style === 'band' && take.events);
+      const events = take.style === 'band' && take.events;
+      const part = expressive(localPart(take.hits, events), events);
       lead ??= part;
       const { ring, play } = performer(rate, take, part, 'straight');
       if (i === 1 && respondent === 1) reply = melodyReply(lead, part, ring);
@@ -280,7 +300,9 @@
   function render(takes, target, score) {
     const rate = Math.min(48000, takes[0].clean.sampleRate);
     const frame = t => Math.round(t * rate);
-    const { parts, groove, chords } = score;
+    const { groove, chords } = score;
+    const parts = score.parts.map((part, i) =>
+      expressive(part, takes[i].style === 'band' && takes[i].events));
     const backing = new Float32Array(frame(bar * 8));
     const strike = takes.some(t => t.style === 'band') ? window.HarmonyKit.strike : null;
     chords.forEach((chord, b) => {
@@ -301,7 +323,7 @@
       if (i === 2) track.set(play(parts[i], parts[target].notes), frame(12));
       track.set(solo, frame(14.4));
       // 第八小节空三拍，每人在最后一拍齐收，语音用和声代替零碎字词。
-      const last = { ...parts[i].notes.at(-1), step: 0 };
+      const last = { ...parts[i].notes.at(-1), step: 0, at: 0 };
       const ending = { ...parts[i], notes: [last] };
       track.set(play(ending, ending.notes, .6), frame(18.6));
       return stem;

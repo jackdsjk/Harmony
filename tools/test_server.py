@@ -195,7 +195,7 @@ class ServerTest(unittest.TestCase):
 
     def test_instrument_scripts_are_served_without_loading_samples(self):
         with patch.object(server.instruments, "load_bank") as load:
-            for script in ["kit.js", "recognize.js"]:
+            for script in ["profile.js", "match.js", "kit.js", "recognize.js"]:
                 conn = HTTPConnection(self.host, timeout=3)
                 try:
                     conn.request("GET", "/" + script)

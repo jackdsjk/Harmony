@@ -64,6 +64,14 @@
     // 连哼时即使音量与明暗接近，也要保留稳定的音高变化。
     for (const hit of anchors) {
       const i = Math.min(frames.length - 1, Math.round(hit.ms / hopMs));
+      // 低音鼓的一次下滑可能在尾部稳定到另一个音名。没有再发力就不补一击。
+      const earlier = starts.findLast(j => j < i);
+      if (earlier != null && hit.midi && hit.midi < 57) {
+        const head = band(frames, earlier, earlier + 6);
+        const body = band(frames, i, i + 6);
+        if (head.bass > .7 && body.bass > .7 && body.power < head.power * .45 &&
+            body.power < band(frames, i - 6, i).power) continue;
+      }
       if ((!starts.length || hit.midi && band(frames, i, i + 6).tone > .22) &&
           starts.every(start => Math.abs(start - i) >= 12)) starts.push(i);
     }
@@ -99,8 +107,20 @@
     const hopMs = 1000 * hop / clean.sampleRate;
     const { starts, hats } = syllables(frames, onsets(frames, anchors, hopMs));
     const last = Math.max(0, Math.min(2999, Math.floor(clean.duration * 1000) - 1));
+    const samples = clean.getChannelData(0);
+    // 检测帧标的是窗中心。回看半窗，避免极短敲击刚好在中心之前而被切掉。
+    const times = starts.map(i => {
+      const center = Math.min(samples.length, i * hop);
+      const from = Math.max(0, center - hop);
+      let peak = 0;
+      for (let j = from; j < Math.min(samples.length, center + hop); j++) peak = Math.max(peak, Math.abs(samples[j]));
+      let pos = from;
+      while (pos < center && Math.abs(samples[pos]) < peak * .08) pos++;
+      const begin = pos > from || center === hop ? pos : center;
+      return Math.min(last, Math.floor(begin * 1000 / clean.sampleRate));
+    });
     const events = starts.map((i, index) => {
-      const ms = Math.min(last, Math.round(i * hopMs));
+      const ms = times[index];
       const end = starts[index + 1] ?? frames.length;
       const early = band(frames, i, Math.min(i + 9, end));
       const peak = Math.max(...frames.slice(i, end).map(f => f.power));
@@ -133,12 +153,17 @@
       } else {
         voice = early.bass > .64 ? 'kick' : 'snare';
       }
-      return { ms, midi, voice, level: Math.sqrt(peak) };
+      return { ms, midi, voice, level: Math.sqrt(peak), end: times[index + 1] };
     });
     events.sort((a, b) => b.level - a.level);
     const loudest = events[0].level || 1;
-    return events.slice(0, 6).map(e => ({ ...e, level: Math.max(1, Math.round(100 * e.level / loudest)) }))
-      .sort((a, b) => a.ms - b.ms);
+    // 先定每一击的边界，再筛最响的六击。弱音即使落选，也不会串到上一击的音高曲线里。
+    return events.slice(0, 6).map(({ ms, midi, voice, level, end }) => {
+      const start = Math.round(ms * clean.sampleRate / 1000);
+      const stop = end == null ? samples.length : Math.round(end * clean.sampleRate / 1000);
+      const profile = window.HarmonyProfile.measure(samples.subarray(start, stop), clean.sampleRate);
+      return { ms, midi, voice, level: Math.max(1, Math.round(100 * level / loudest)), profile };
+    }).sort((a, b) => a.ms - b.ms);
   }
 
   window.HarmonyRecognize = { analyze };

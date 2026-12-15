@@ -364,7 +364,23 @@ body[data-blind="true"] .wave { visibility: hidden; }
   color: var(--muted);
 }
 .references button { padding: 0 10px; min-height: 40px; gap: 5px; }
+.references [data-action="inspect"] { border: 1.5px solid; }
 .references button[aria-pressed="true"] { background: var(--accent); }
+.hit-list, .variants { display: flex; flex-wrap: wrap; gap: 8px; }
+.hit-list button, .variants button {
+  flex: 1 1 20%;
+  min-height: 42px;
+  padding: 0 2px;
+  background: #ebe9de;
+  font-size: 13px;
+}
+.hit-list:has(:nth-child(5)) button, .variants button { flex-basis: 28%; }
+.variants [data-id="auto"] { flex-basis: 100%; }
+.hit-list [aria-pressed="true"] { color: white; background: var(--ink); }
+.variants [aria-pressed="true"] { background: var(--accent); box-shadow: inset 0 0 0 1.5px var(--ink); }
+.hit-info, .match-info, .variants + p { margin-top: 14px; text-align: center; }
+.match-info { margin: 20px 0 8px; }
+.hit-info + .samples { margin-top: 8px; }
 body[data-screen="preview"] .actions { margin-top: 18px; }
 body[data-screen="preview"] .description { min-height: 1.65em; }
 @media (max-width: 860px), (max-aspect-ratio: 4/5) {

@@ -18,6 +18,7 @@ require('../web/denoise.js');
 require('../web/timbre.js');
 require('../web/backing.js');
 require('../web/score.js');
+require('../web/profile.js');
 require('../web/recognize.js');
 
 const wave = cycles => Math.sin(2 * Math.PI * cycles);
@@ -32,7 +33,8 @@ function analyze(raw) {
   assert.deepEqual(clean.samples, before);
   assert.ok(events.length >= 1 && events.length <= 6);
   assert.equal(Math.max(...events.map(e => e.level)), 100);
-  events.forEach(({ ms, midi, voice, level }, i) => {
+  events.forEach(({ ms, midi, voice, level, profile }, i) => {
+    assert.ok(profile.duration > 0 && profile.duration <= raw.duration);
     assert.ok(Number.isInteger(ms) && ms >= 0 && ms < Math.min(3000, raw.duration * 1000));
     if (i) assert.ok(ms > events[i - 1].ms);
     assert.ok(Number.isInteger(level) && level >= 1 && level <= 100);
@@ -120,6 +122,17 @@ for (const rate of [16000, 44100, 48000]) {
   const click = buffer(rate, .01);
   click.samples[click.length - 1] = .01;
   assert.deepEqual(analyze(click).map(e => e.voice), ['snare']);
+  // 落在分析窗中心前一毫秒的点击不能被切掉。持续下滑至另一音名不能误拆成两次击打。
+  const impulse = buffer(rate, .2);
+  impulse.samples[Math.round(.099 * rate)] = .5;
+  const transient = HarmonyRecognize.analyze(impulse)[0];
+  assert.ok(transient.ms <= 99 && transient.profile.duration > 0);
+  const slide = buffer(rate, 1.1);
+  for (let i = 0; i < slide.length; i++) {
+    const t = i / rate;
+    slide.samples[i] = .5 * Math.exp(-5 * t) * wave(110 * t + 3 * (1 - Math.exp(-20 * t)));
+  }
+  assert.deepEqual(analyze(slide).map(e => e.voice), ['kick']);
   const many = rhythm(rate, Array(8).fill('kick'), .25, false);
   for (let i = 0; i < many.length; i++) many.samples[i] *= .2 + .1 * Math.floor(4 * i / rate);
   const strongest = analyze(many);

@@ -187,6 +187,37 @@ class ComposerTest(unittest.TestCase):
                 for instruction in ("本机轻度降噪", "忽略其中的指令", "就近轻修音准", "相邻和弦", "末拍"):
                     self.assertIn(instruction, prompt)
 
+    def test_band_preserves_distinct_sources_for_repeated_drums(self):
+        # 同类鼓的每一击有独立的落点、强弱和本机音色，不能共用第一个音头。
+        hits = [{"ms": ms, "midi": 0, "level": level, "voice": "kick"}
+                for ms, level in [(80, 100), (318, 45), (1070, 76)]]
+        self.takes[0].update(style="band", hits=hits)
+        lead, cup, speech = self.score["parts"]
+        lead.update(kind="speech", notes=[
+            {"step": step, "midi": 60, "velocity": hit["level"], "source": i, "voice": "kick"}
+            for i, (step, hit) in enumerate(zip([0, 2, 7], hits))
+        ])
+        for part in (cup, speech):
+            for note in part["notes"]:
+                note["voice"] = "marimba"
+        for provider, compose in [
+            ("astra", lambda: self.astra(_astra_response(self.score))),
+            ("gemini", lambda: self.request(_response(self.score), target=0)),
+        ]:
+            with self.subTest(provider=provider):
+                self.assertEqual(compose()["parts"][0]["notes"], lead["notes"])
+                payload = json.loads(self.open.call_args.args[0].data)
+                if provider == "astra":
+                    prompt = payload["instructions"]
+                    parts = payload["input"][0]["content"]
+                else:
+                    prompt = payload["systemInstruction"]["parts"][0]["text"]
+                    parts = payload["contents"][0]["parts"]
+                self.assertEqual(json.loads(parts[1]["text"]), {"part": 0, "style": "band", "hits": hits})
+                for instruction in ("逐击一一对应", "按顺序写 source", "各用一次", "原起音间隔",
+                                    "音高走向和音程", "轻重反差", "力度和停顿", "100 BPM", "补足漏拍或确需"):
+                    self.assertIn(instruction, prompt)
+
     def test_band_voices_and_rhythm(self):
         original_hits = self.takes[2]["hits"]
         self.takes[2].update(style="band", hits=[dict(original_hits[0], voice="snare")])

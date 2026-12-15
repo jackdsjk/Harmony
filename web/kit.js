@@ -22,7 +22,8 @@
           const bytes = Uint8Array.from(atob(wav), c => c.charCodeAt(0));
           const clip = await decoder.decodeAudioData(bytes.buffer);
           if (!Number.isInteger(midi) || !clip.length || clip.numberOfChannels !== 1) throw Error('kit');
-          return { midi, rate: clip.sampleRate, samples: clip.getChannelData(0) };
+          const samples = clip.getChannelData(0), rate = clip.sampleRate;
+          return { midi, rate, samples, profile: window.HarmonyProfile.measure(samples, rate) };
         }));
         return [voice, sources];
       }));
@@ -35,6 +36,10 @@
   function load() {
     if (bank) return Promise.resolve();
     return loading ??= download().finally(() => { loading = null; });
+  }
+
+  function options(event) {
+    return window.HarmonyMatch.options({ ...event, original: event.midi }, bank[event.voice]);
   }
 
   // 仅当整句超出音源的自然音区时才移八度，保留音程和方向。
@@ -68,22 +73,28 @@
 
   function perform(dst, rate, notes, decay) {
     const shift = shifts(notes);
-    notes.forEach(({ at, midi, voice, velocity }, i) => {
+    notes.forEach((note, i) => {
+      const { at, midi, voice, velocity } = note;
       const start = Math.round(at * rate);
+      const gain = .78 * (velocity / 100) ** .72;
+      if (note.profile) {
+        window.HarmonyMatch.play(dst, rate, start, note, bank[voice], gain);
+        return;
+      }
       const gap = (notes[i + 1]?.at ?? Infinity) - at;
       // 不截掉上一击的尾音。琴音到下一次落键自然收尾，鼓与镲允许叠响。
       const sustain = tuned(voice) ? Math.min(.45 + decay * .012, gap + .09) : .35 + decay * .009;
-      strike(dst, rate, start, voice, midi + (shift[voice] || 0), Math.round(rate * sustain),
-        .78 * (velocity / 100) ** .72);
+      strike(dst, rate, start, voice, midi + (shift[voice] || 0), Math.round(rate * sustain), gain);
     });
     for (let i = 0; i < dst.length; i++) dst[i] = Math.tanh(dst[i]);
   }
 
   function preview(rate, events) {
     // 试听复现本人轻重和间隔，不量化到合奏节拍，也不为单击补音。
-    const notes = events.map(e => ({ ...e, at: (e.ms - events[0].ms) / 1000, velocity: e.level }));
+    const notes = events.map(e => ({ ...e, original: e.midi, at: (e.ms - events[0].ms) / 1000, velocity: e.level }));
     const last = notes.at(-1);
-    const tail = { kick: .85, snare: .65, hat: .5, marimba: 1.2, piano: 1.4 }[last.voice];
+    const tail = last.profile ? Math.max(.045, last.profile.duration) :
+      { kick: .85, snare: .65, hat: .5, marimba: 1.2, piano: 1.4 }[last.voice];
     const out = new AudioBuffer({ numberOfChannels: 1, sampleRate: rate, length: Math.ceil(rate * (last.at + tail)) });
     perform(out.getChannelData(0), rate, notes, 80);
     return out;
@@ -91,14 +102,17 @@
 
   function phrase(rate, part, groove, rhythm = part.notes, duration = 2.4) {
     const dst = new Float32Array(Math.round(rate * duration));
-    const notes = rhythm.map(({ step, velocity }, i) => {
+    const notes = rhythm.map(({ step, at, velocity }, i) => {
       const note = part.notes[Math.floor(i * part.notes.length / rhythm.length)];
-      const at = duration / 2.4 * (.15 * step + (groove === 'swing' && step % 2 ? .04 : 0));
-      return { ...note, at, velocity: Math.sqrt(note.velocity * velocity) };
+      const time = at ?? (.15 * step + (groove === 'swing' && step % 2 ? .04 : 0));
+      // 半小节问答等比例收紧尾音和间隔，避免前一声的余响填掉原来的停顿。
+      const scale = duration === 1.2 ? .5 : 1;
+      const length = note.profile && note.profile.duration * scale * (note.scale ?? 1);
+      return { ...note, at: duration / 2.4 * time, length, velocity: Math.sqrt(note.velocity * velocity) };
     });
     perform(dst, rate, notes, part.decay);
     return dst;
   }
 
-  window.HarmonyKit = { names, load, preview, phrase, strike, ready: () => !!bank };
+  window.HarmonyKit = { names, load, options, preview, phrase, strike, ready: () => !!bank };
 })();
