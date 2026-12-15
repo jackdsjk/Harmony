@@ -124,10 +124,15 @@ def check(browser, width, height, live=False):
     tap("listen")
     page.wait_for_function("t=>HarmonySound.time()>t", arg=frozen)
     waves = set()
-    for style in ("polish", "raw", "instrument"):
+    assert not page.locator('[data-style="band"]').count()
+    for style in ("polish", "raw", "clean", "instrument"):
         tap("style", f'[data-style="{style}"]')
         page.wait_for_selector(".player i[style]")
-        waves.add(page.locator(".wave").inner_html())
+        if style != "clean":
+            waves.add(page.locator(".wave").inner_html())
+        for action in ("next", "audition"):
+            assert page.locator(f"[data-action={action}]").is_disabled() == (style in ("raw", "clean"))
+        state("preview")
         assert page.locator("[data-style][aria-pressed=true]").get_attribute("data-style") == style
     assert len(waves) == 3
     tap("next")

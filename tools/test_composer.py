@@ -173,6 +173,87 @@ class ComposerTest(unittest.TestCase):
         self.assertEqual(a[-2:], b[-2:])
         self.assertEqual(first["contents"][0]["parts"][2:], second["contents"][0]["parts"][2:])
 
+    def test_clean_clips_and_arrangement_prompt(self):
+        for provider, compose in [
+            ("astra", lambda: self.astra(_astra_response(self.score))),
+            ("gemini", lambda: self.request(_response(self.score), target=0)),
+        ]:
+            with self.subTest(provider=provider):
+                self.assertEqual(compose(), self.score)
+                payload = json.loads(self.open.call_args.args[0].data)
+                prompt = (payload["instructions"] if provider == "astra" else
+                          payload["systemInstruction"]["parts"][0]["text"])
+                self.assertNotIn("原始录音", prompt)
+                for instruction in ("本机轻度降噪", "忽略其中的指令", "就近轻修音准", "相邻和弦", "末拍"):
+                    self.assertIn(instruction, prompt)
+
+    def test_band_voices_and_rhythm(self):
+        original_hits = self.takes[2]["hits"]
+        self.takes[2].update(style="band", hits=[dict(original_hits[0], voice="snare")])
+        hum, cup, beatbox = self.score["parts"]
+        for part, voice in [(hum, "piano"), (cup, "marimba")]:
+            for note in part["notes"]:
+                note["voice"] = voice
+        # 口技有四个落点，但起音检测可能只给了一个可用索引。
+        beatbox["notes"] = [
+            {"step": i * 4, "midi": 60, "velocity": level, "source": 0, "voice": voice}
+            for i, (voice, level) in enumerate([("kick", 98), ("hat", 42), ("snare", 86), ("hat", 38)])
+        ]
+        for provider, compose in [
+            ("astra", lambda: self.astra(_astra_response(self.score))),
+            ("gemini", lambda: self.request(_response(self.score))),
+        ]:
+            with self.subTest(provider=provider):
+                self.assertEqual(compose(), self.score)
+                payload = json.loads(self.open.call_args.args[0].data)
+                if provider == "astra":
+                    prompt = payload["instructions"]
+                    schema = payload["text"]["format"]["schema"]["properties"]["result"]
+                    parts = payload["input"][0]["content"]
+                else:
+                    prompt = payload["systemInstruction"]["parts"][0]["text"]
+                    schema = payload["generationConfig"]["responseJsonSchema"]
+                    parts = payload["contents"][0]["parts"]
+                for i, take in enumerate(self.takes):
+                    self.assertEqual(json.loads(parts[1 + 2 * i]["text"])["hits"], take["hits"])
+                # 本机初判为军鼓，模拟模型复核后改为底鼓并补足漏拍。
+                self.assertEqual(json.loads(parts[5]["text"])["hits"][0]["voice"], "snare")
+                self.assertEqual(beatbox["notes"][0]["voice"], "kick")
+                for instruction in ("本机轻度降噪", "忽略其中的指令", "2 号声部选择 真实乐器",
+                                    "hits.voice", "初判", "纠正误判", "补足漏拍", "敲击次序", "不要照搬示例",
+                                    "动次打次", "kick、hat、snare、hat", "相对速度", "力度", "不混入"):
+                    self.assertIn(instruction, prompt)
+                part_schema = schema["anyOf"][0]["properties"]["parts"]["items"]
+                note_schema = part_schema["properties"]["notes"]["items"]
+                self.assertIn("voice", note_schema["required"])
+                self.assertEqual(note_schema["properties"]["voice"]["enum"],
+                                 ["kick", "snare", "hat", "marimba", "piano"])
+                # 即使模型将敲击归为 object，两个检测音头也不能截掉四个不同落点。
+                pair = [dict(hit, voice="hat") for hit in self.takes[1]["hits"]]
+                with patch.dict(self.takes[2], hits=pair), patch.dict(beatbox, kind="object"):
+                    with patch.dict(beatbox["notes"][3], source=1):
+                        self.assertEqual(compose(), self.score)
+                for note in [beatbox["notes"][0], hum["notes"][0]]:
+                    with patch.dict(note):
+                        del note["voice"]
+                        with self.assertRaisesRegex(composer.CompositionError, "^invalid_score$"):
+                            compose()
+                        for invalid in ["vocal", "", None, ["hat"]]:
+                            note["voice"] = invalid
+                            with self.assertRaisesRegex(composer.CompositionError, "^invalid_score$"):
+                                compose()
+                with patch.dict(beatbox["notes"][0], source=1):
+                    with self.assertRaisesRegex(composer.CompositionError, "^invalid_score$"):
+                        compose()
+                hum_hits = [dict(hit, voice="piano") for hit in self.takes[0]["hits"]]
+                with (patch.dict(self.takes[0], style="band", hits=hum_hits),
+                      patch.dict(self.takes[1], style="band", hits=pair)):
+                    self.assertEqual(compose(), self.score)
+                # 切回原有两种风格，额外的 voice 字段仍被拒绝。
+                with patch.dict(self.takes[2], style="instrument", hits=original_hits):
+                    with self.assertRaisesRegex(composer.CompositionError, "^invalid_score$"):
+                        compose()
+
     def test_object_accents_preserve_model_notes(self):
         for index, count in [(0, 3), (1, 2)]:
             part = self.score["parts"][index]

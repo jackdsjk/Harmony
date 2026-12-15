@@ -1,4 +1,4 @@
-"""Harmony 的本机网页与同源作曲接口。只在回环地址监听，不保存录音。"""
+"""Harmony 的本机网页与同源作曲、乐器接口。只在回环地址监听，不保存录音。"""
 
 import argparse
 import base64
@@ -15,15 +15,16 @@ from threading import BoundedSemaphore
 from urllib.parse import urlsplit
 
 if __package__:
-    from . import composer
+    from . import composer, instruments
 else:
-    import composer
+    import composer, instruments
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "gemini-3.6-flash"
 ASTRA_MODEL = "gpt-6.3-astra"
 STATIC = {"index.html", "style.css", "app.js", "sounds.js", "microphone.js",
-          "pitchy.js", "timbre.js", "score.js", "cloud.js"}
+          "pitchy.js", "denoise.js", "timbre.js", "retune.js", "backing.js", "score.js", "cloud.js",
+          "kit.js", "recognize.js"}
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
 
 
@@ -73,7 +74,7 @@ def astra_endpoint(value):
 def validate_take(take):
     if not isinstance(take, dict) or take.get("consent") is not True:
         raise composer.CompositionError("consent")
-    if set(take) != {"audio", "style", "hits", "consent"} or take["style"] not in ("polish", "instrument"):
+    if set(take) != {"audio", "style", "hits", "consent"} or take["style"] not in ("polish", "instrument", "band"):
         raise ValueError
     # 只收前端重新编码的 PCM，不允许原文件的文件名、标签或额外数据块。
     if not isinstance(take["audio"], str):
@@ -98,10 +99,13 @@ def validate_take(take):
     hits = take["hits"]
     if not isinstance(hits, list) or not 1 <= len(hits) <= 6:
         raise ValueError
+    band = take["style"] == "band"
+    fields = {"ms", "midi", "level", "voice"} if band else {"ms", "midi", "level"}
     last = -1
     for hit in hits:
-        if (not isinstance(hit, dict) or set(hit) != {"ms", "midi", "level"}
-                or not all(type(value) is int for value in hit.values())
+        if (not isinstance(hit, dict) or set(hit) != fields
+                or (band and hit["voice"] not in composer.BAND_VOICES)
+                or not all(type(hit[key]) is int for key in ("ms", "midi", "level"))
                 or not last < hit["ms"] < size / 32 or not 1 <= hit["level"] <= 100
                 or (hit["midi"] != 0 and not 28 <= hit["midi"] <= 108)):
             raise ValueError
@@ -147,6 +151,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_host():
             return self.reply(403, {"error": "forbidden"})
         name = self.path.split("?", 1)[0][1:] or "index.html"
+        if name == "api/instruments":
+            # 同源 GET 可能不带 Origin。自定义头阻止跨站页面借图片等请求触发首次加载。
+            if (self.command != "GET" or self.headers.get("X-Harmony-Kit") != "1"
+                    or self.headers.get("Origin") not in (None, "http://" + self.headers["Host"])
+                    or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+                return self.reply(403, {"error": "forbidden"})
+            try:
+                bank = instruments.load_bank()
+            except Exception:
+                return self.reply(503, {"error": "instruments_unavailable"})
+            return self.reply(200, bank)
         if name == "api/status":
             if not self.server.api_key:
                 return self.reply(200, {"configured": False})

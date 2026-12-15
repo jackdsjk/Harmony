@@ -15,11 +15,78 @@ from playwright.sync_api import sync_playwright
 
 from check_web import CHROME_ARGS, FIXTURE
 import composer
+import instruments
 from server import create_server
+
+
+def synthetic_bank():
+    """只在测试进程内合成不同音高的短音，沿用真实接口的 WAV 解码和选音过程。"""
+    bank = {}
+    rate = 44100
+    for voice, pitches in [("kick", [36]), ("snare", [38]), ("hat", [42]),
+                           ("marimba", [72, 83]), ("piano", [48, 60])]:
+        bank[voice] = []
+        for midi in pitches:
+            hz = 440 * 2 ** ((midi - 69) / 12)
+            buf = BytesIO()
+            with wave.open(buf, "wb") as wav:
+                wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                wav.writeframes(b"".join(struct.pack("<h", round(
+                    26000 * math.sin(2 * math.pi * hz * i / rate) * math.exp(-15 * i / rate)
+                )) for i in range(rate // 2)))
+            bank[voice].append({"midi": midi, "wav": base64.b64encode(buf.getvalue()).decode("ascii")})
+    return bank
+
+
+def beat_input():
+    """四个不同强弱和间隔的合成音头，包含低音、擦音和爆破音。"""
+    rate = 16000
+    pcm = bytearray(rate * 4)
+    seed, prev, mid = 39, 0, 0
+    for j, start in enumerate((.1, .4, .83, 1.13)):
+        for i in range(4000):
+            t = i / rate
+            seed = seed * 16807 % 2147483647
+            noise = seed / 1073741824 - 1
+            mid += .5 * (noise - mid)
+            if j == 0:
+                x = .4 * math.sin(2 * math.pi * 130 * t)
+            elif j == 2:
+                x = .42 * mid + .22 * math.sin(2 * math.pi * 810 * t)
+            else:
+                x = (.3 if j == 1 else .18) * (noise - prev)
+            prev = noise
+            struct.pack_into("<h", pcm, 2 * (round(rate * start) + i),
+                             int(30000 * x * math.exp(-11 * t) * min(1, 1000 * t)))
+    data = BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wav.writeframes(pcm)
+    return {"name": "memory.wav", "mimeType": "audio/wav", "buffer": data.getvalue()}
+
+
+def check_clean_upload(data, part):
+    """只检查模拟请求内的能量。前两段带连续 60 Hz 底噪，第三段应从选定的有声区开始。"""
+    with wave.open(BytesIO(data), "rb") as wav:
+        assert wav.getnchannels() == 1 and wav.getsampwidth() == 2 and wav.getframerate() == 16000
+        pcm = memoryview(wav.readframes(wav.getnframes())).cast("h")
+
+    def rms(start):
+        window = pcm[start:start + 2400]
+        return math.sqrt(sum(value ** 2 for value in window) / len(window))
+
+    if part < 2:
+        assert abs(len(pcm) - 38400) <= 1
+        # 底噪均方根约 232，哼唱与杯声分别约 7690 和 4270。整体压低音量不能通过。
+        assert rms(1200) < 130 and rms(34800) < 130
+        assert rms(6000) > (6500 if part == 0 else 3500)
+    else:
+        assert len(pcm) == 48000 and rms(1200) > 1800
 
 
 def check(browser, *, gemini=False):
     calls, requests, errors, inputs = [], [], [], []
+    verify_clean = False
     styles = ["polish", "instrument", "instrument"]
     relay = "https://relay.example/v1"
     config = {} if gemini else {"provider": "astra", "model": "gpt-6.3-astra", "base_url": relay}
@@ -31,6 +98,7 @@ def check(browser, *, gemini=False):
             assert request.full_url.startswith("https://generativelanguage.googleapis.com/v1beta/models/")
             parts = payload["contents"][0]["parts"]
             instructions = payload["systemInstruction"]["parts"][0]["text"]
+            schema = payload["generationConfig"]["responseJsonSchema"]
         else:
             assert request.full_url == relay + "/responses"
             assert request.get_header("Authorization") == "Bearer fake"
@@ -39,12 +107,20 @@ def check(browser, *, gemini=False):
             parts = payload["input"][0]["content"]
             assert [part["type"] for part in parts] == ["input_text"] + ["input_text", "input_audio"] * 3
             instructions = payload["instructions"]
+            schema = payload["text"]["format"]["schema"]["properties"]["result"]
         target = int(parts[0]["text"].split("target=")[1][0])
         takes = [json.loads(item["text"]) for item in parts[1::2]]
         assert len(takes) == 3 and len(parts) == 7
+        assert "本机轻度降噪" in instructions
+        band = [i for i, take in enumerate(takes) if take["style"] == "band"]
+        part_schema = schema["anyOf"][0]["properties"]["parts"]["items"]
+        note_schema = part_schema["properties"]["notes"]["items"]
+        assert ("voice" in note_schema["required"]) == bool(band)
+        assert ("voice" in note_schema["properties"]) == bool(band)
+        assert ("动次打次" in instructions) == bool(band)
         fingerprints = []
         for i, take in enumerate(takes):
-            style = "人声润色" if take["style"] == "polish" else "乐器化"
+            style = {"polish": "人声润色", "instrument": "乐器化", "band": "真实乐器"}[take["style"]]
             assert f"{i} 号声部选择 {style}" in instructions
             clip = parts[2 * i + 2]
             if gemini:
@@ -55,6 +131,8 @@ def check(browser, *, gemini=False):
                 assert prefix == "data:audio/wav;base64"
             data = base64.b64decode(encoded, validate=True)
             assert data.startswith(b"RIFF") and len(data) <= 96044
+            if verify_clean:
+                check_clean_upload(data, i)
             fingerprints.append(hash(data))
         calls.append((target, [t["style"] for t in takes]))
         inputs.append(fingerprints)
@@ -71,6 +149,21 @@ def check(browser, *, gemini=False):
             "chords": [{"root": 48, "mood": "major"}] * 8,
             "groove": "straight",
         }
+        if band:
+            hits = takes[0]["hits"]
+            assert len(hits) == 4 and hits[1]["level"] > hits[-1]["level"], hits
+            assert [hit["voice"] for hit in hits] == ["kick", "hat", "snare", "hat"]
+            assert "hits.voice" in instructions
+            for take in takes:
+                assert all(("voice" in hit) == (take["style"] == "band") for hit in take["hits"])
+            assert all(abs(h["ms"] - ms) <= 30 for h, ms in zip(hits, (100, 400, 830, 1130)))
+            for part in score["parts"]:
+                for note in part["notes"]:
+                    note["voice"] = "piano" if part["kind"] == "sung" else "marimba"
+            score["parts"][band[0]].update(kind="speech", notes=[
+                {"step": i * 4, "midi": 60, "velocity": level, "source": 0, "voice": voice}
+                for i, (voice, level) in enumerate([("kick", 98), ("hat", 42), ("snare", 86), ("hat", 38)])
+            ])
         if gemini:
             reply = {"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(score)}]}}
             response = {"candidates": [reply]}
@@ -81,7 +174,9 @@ def check(browser, *, gemini=False):
             ]}
         return BytesIO(json.dumps(response).encode())
 
-    with patch.object(composer, "build_opener") as build, create_server(port=0, api_key="fake", **config) as server:
+    with (patch.object(composer, "build_opener") as build,
+          patch.object(instruments, "load_bank", side_effect=synthetic_bank) as load_bank,
+          create_server(port=0, api_key="fake", **config) as server):
         build.return_value.open.side_effect = model_reply
         Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/"
@@ -111,6 +206,7 @@ def check(browser, *, gemini=False):
             page.wait_for_selector("dialog[open] [data-action=consent]")
             dialog = page.locator("dialog[open]")
             text = dialog.inner_text().lower()
+            assert "降噪" in text and "三段原始声音片段" not in text
             if gemini:
                 assert "gemini" in text and "google" in text and "55" in text
                 assert "relay.example" not in text and "astra" not in text
@@ -133,7 +229,36 @@ def check(browser, *, gemini=False):
             page.add_init_script(FIXTURE)
             page.goto(url)
             assert page.evaluate("window.__harmonyFixture === true")
+            # 缺少干净片段、混入任一原声、未同意或编码时撤回，都不得发出 HTTP 请求。
+            failures = page.evaluate("""async () => {
+                const make = () => new AudioBuffer({length:1600, numberOfChannels:1, sampleRate:16000});
+                const results = [];
+                for (const mode of ['missing', 'raw', 'other', 'refuse', 'revoke']) {
+                    const takes = Array.from({length:3}, () =>
+                        ({raw:make(), clean:make(), consent:true, style:'polish', hits:[]}));
+                    if (mode === 'missing') delete takes[1].clean;
+                    if (mode === 'raw') takes[1].clean = takes[1].raw;
+                    if (mode === 'other') takes[1].clean = takes[0].raw;
+                    if (mode === 'refuse') takes[1].consent = false;
+                    const work = HarmonyCloud.compose(takes, 0, new AbortController().signal, {});
+                    if (mode === 'revoke') takes[1].consent = false;
+                    results.push(await work.then(() => 'sent', error => error.message));
+                }
+                return results;
+            }""")
+            assert failures == ["input", "input", "input", "consent", "consent"]
+            assert not requests and not calls
             page.evaluate("""() => {
+                // 不替换算法。用弱引用确认实际录音经降噪一次，重试和换风格只重用结果。
+                window.cleanCount = 0;
+                const processed = new WeakSet();
+                const clean = HarmonyDenoise.clean;
+                HarmonyDenoise.clean = raw => {
+                    const output = clean(raw);
+                    window.cleanCount++;
+                    processed.add(output);
+                    return output;
+                };
                 const play = HarmonySound.play;
                 HarmonySound.play = (buffer, offset) => {
                     window.playedDuration = buffer.duration;
@@ -142,6 +267,8 @@ def check(browser, *, gemini=False):
                 const start = AudioBufferSourceNode.prototype.start;
                 window.activeSongs = 0;
                 AudioBufferSourceNode.prototype.start = function (...args) {
+                    if (this.context instanceof OfflineAudioContext && this.context.sampleRate === 16000 &&
+                        !processed.has(this.buffer)) throw Error('未使用本轮降噪结果');
                     if (this.context instanceof AudioContext && this.buffer?.duration === 19.2) {
                         window.activeSongs++;
                         this.addEventListener('ended', () => window.activeSongs--, {once: true});
@@ -234,6 +361,7 @@ def check(browser, *, gemini=False):
             page.wait_for_timeout(1050)
             tap("finish")
             state("preview")
+            tap("style", '[data-style="polish"]')
             ask_consent(3)
             tap("consent")
             state("invite")
@@ -255,6 +383,7 @@ def check(browser, *, gemini=False):
             state("result")
             assert calls[-1] == (0, ["instrument"] * 3)
             assert inputs[-1] == inputs[-2]
+            assert page.evaluate("window.cleanCount === 4")
 
             # 已经收到的响应即便在取消后才完成解析，也不应覆盖当前页面。
             page.evaluate("""() => {
@@ -300,7 +429,7 @@ def check(browser, *, gemini=False):
                 wav.writeframes(bytes(16000 * 2) + b"".join(
                     struct.pack("<h", int(6000 * math.sin(.13 * i))) for i in range(48000)))
 
-            def select_clip():
+            def select_clip(style="polish"):
                 page.locator("input[type=file]").set_input_files({
                     "name": "memory.wav", "mimeType": "audio/wav", "buffer": source.getvalue()})
                 state("trim")
@@ -309,6 +438,9 @@ def check(browser, *, gemini=False):
                 assert float(slider.input_value()) == 1
                 tap("use-clip")
                 state("preview")
+                assert page.locator('[data-style="band"][aria-pressed=true]').count()
+                if style != "band":
+                    tap("style", f'[data-style="{style}"]')
 
             for i in range(3):
                 select_clip()
@@ -365,16 +497,21 @@ def check(browser, *, gemini=False):
             assert requests == [(url + "api/compose", [True] * 3)] * 8
             assert calls[-1] == (0, ["instrument", "polish", "polish"])
 
-            # 从文件选取三音哼唱和单击。两人接力只在本机试听，三人同意后才按模型谱复奏。
+            # 从文件选取带底噪的三音哼唱和单击。两人接力只在本机试听，三人同意后才按模型谱复奏。
+            verify_clean = True
             page.reload()
             for i, pitches in enumerate([(261.63, 329.63, 440), (1046.5,)]):
                 state("invite")
-                pcm = bytearray(32000 * 2)
+                pcm = bytearray(38400 * 2)
+                for n in range(38400):
+                    struct.pack_into("<h", pcm, 2 * n, int(330 * math.sin(2 * math.pi * 60 * n / 16000)))
                 for j, hz in enumerate(pitches):
                     for n in range(7200):
                         t = n / 16000
                         value = math.sin(2 * math.pi * hz * t) * math.exp(-(8 if i else 1) * t)
-                        struct.pack_into("<h", pcm, 2 * (1600 + j * 9600 + n), int(12000 * value))
+                        pos = 2 * (5600 + j * 9600 + n)
+                        noise, = struct.unpack_from("<h", pcm, pos)
+                        struct.pack_into("<h", pcm, pos, noise + int(12000 * value))
                 data = BytesIO()
                 with wave.open(data, "wb") as wav:
                     wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
@@ -382,6 +519,7 @@ def check(browser, *, gemini=False):
                 page.locator("input[type=file]").set_input_files({
                     "name": "local.wav", "mimeType": "audio/wav", "buffer": data.getvalue()})
                 state("preview")
+                tap("style", '[data-style="polish"]')
                 if i:
                     assert page.locator(".player.relay").count() == 1
                     assert page.locator('[data-action="listen"]').get_attribute("aria-label") == "暂停两小节预览"
@@ -401,6 +539,76 @@ def check(browser, *, gemini=False):
                 slider.dispatchEvent(new Event('input'));
             }""")
             assert "第二位 · 复奏旋律" in page.locator(".playing-part").inner_text()
+            # 真乐器的加载失败不能隐式切换回人声。等待中撤回、切换都不触发迟到播放。
+            verify_clean = False
+            page.reload()
+            state("invite")
+            initial = load_bank.call_count
+            beats = beat_input()
+            load_bank.side_effect = ValueError("private")
+            page.locator("input[type=file]").set_input_files(beats)
+            state("preview")
+            page.get_by_text("音源加载失败", exact=False).wait_for()
+            for action in ("listen", "audition", "next"):
+                assert page.locator(f"[data-action={action}]").is_disabled()
+            assert load_bank.call_count == initial + 1 and len(requests) == 9
+            assert not page.locator(".art.sounding").count()
+            load_bank.side_effect = synthetic_bank
+            page.evaluate("""() => {
+                const send = window.fetch;
+                window.fetch = async (...args) => {
+                    const response = await send(...args);
+                    if (args[0] === '/api/instruments') {
+                        await new Promise(resolve => {
+                            window.finishKit = resolve;
+                            document.body.dataset.delayed = 'true';
+                        });
+                    }
+                    return response;
+                };
+            }""")
+            tap("style", '[data-style="band"]')
+            page.wait_for_selector('body[data-delayed="true"]')
+            tap("style", '[data-style="clean"]')
+            assert page.locator("[data-action=next]").is_disabled()
+            tap("style", '[data-style="band"]')
+            tap("discard")
+            state("invite")
+            page.evaluate("async () => { finishKit(); await HarmonyKit.load(); }")
+            assert not page.locator(".art.sounding").count()
+            assert load_bank.call_count == initial + 2
+            for i in range(3):
+                state("invite")
+                if i == 0:
+                    page.locator("input[type=file]").set_input_files(beats)
+                    state("preview")
+                    detail = page.locator(".description").inner_text()
+                    assert "底鼓 · 闭镲 · 军鼓 · 闭镲" in detail, detail
+                    assert page.evaluate("document.documentElement.scrollHeight <= innerHeight+1")
+                    tap("style", '[data-style="raw"]')
+                    assert page.locator("[data-action=next]").is_disabled()
+                    tap("style", '[data-style="band"]')
+                    tap("audition")
+                    assert page.locator("[data-action=listen]").get_attribute("aria-label") == "暂停两小节预览"
+                else:
+                    select_clip("band")
+                ask_consent(9)
+                tap("consent")
+            state("result")
+            assert calls[-1] == (0, ["band"] * 3)
+            assert len(requests) == len(calls) == 10 and load_bank.call_count == initial + 2
+            tap("solo", '[data-id="0"]')
+            assert "底鼓、闭镲、军鼓" in page.locator(".description").inner_text()
+            tap("restyle")
+            tap("edit", '[data-id="1"]')
+            tap("style", '[data-style="polish"]')
+            ask_consent(10)
+            tap("consent")
+            state("invite")
+            tap("next")
+            state("result")
+            assert calls[-1] == (0, ["band", "polish", "band"])
+            assert len(requests) == len(calls) == 11 and inputs[-1] == inputs[-2]
             if not gemini:
                 # 模拟中转拒绝音频、乐谱残缺和服务重启，不允许降级到其他模型。
                 with patch.object(build.return_value, "open") as transport:
@@ -426,7 +634,7 @@ def check(browser, *, gemini=False):
                     state("invite")
                     assert not page.locator("[data-action=reset]").is_visible()
             assert not errors, errors
-            print(browser.version, "Gemini" if gemini else "Astra", "本机模拟云端作曲、盲听与选段流程通过", flush=True)
+            print(browser.version, "Gemini" if gemini else "Astra", "降噪上传、模拟作曲、盲听与选段流程通过", flush=True)
         finally:
             page.close()
             server.shutdown()

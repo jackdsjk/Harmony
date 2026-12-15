@@ -1,4 +1,4 @@
-// 只将本轮已授权的三个片段与乐谱提示发往同源服务。文件名和元数据留在本机。
+// 只将本轮已授权的三段降噪音频发往同源服务。原声、文件名和元数据留在本机。
 (() => {
   async function status() {
     if (!/^https?:$/.test(location.protocol)) return null;
@@ -19,12 +19,12 @@
     }
   }
 
-  async function encode(raw) {
+  async function encode(clean) {
     const rate = 16000;
-    const length = Math.min(3 * rate, Math.ceil(rate * raw.duration));
+    const length = Math.min(3 * rate, Math.ceil(rate * clean.duration));
     const offline = new OfflineAudioContext(1, length, rate);
     const input = offline.createBufferSource();
-    input.buffer = raw;
+    input.buffer = clean;
     input.connect(offline.destination);
     input.start();
     const pcm = (await offline.startRendering()).getChannelData(0);
@@ -55,13 +55,22 @@
 
   async function compose(takes, target, signal, service) {
     if (!service || takes.length !== 3 ||
-        ![0, 1, 2].every(i => takes[i]?.consent === true && takes[i].style !== 'raw')) {
+        ![0, 1, 2].every(i => takes[i]?.consent === true && ['polish', 'instrument', 'band'].includes(takes[i].style))) {
       throw Error('consent');
     }
-    const clips = await Promise.all(takes.map(async take => ({
-      style: take.style, consent: take.consent, hits: take.hits, audio: await encode(take.raw)
-    })));
+    // 缺失降噪结果、误传原声或换了片段时立即停止，绝不回退到原始录音。
+    const selected = takes.map(({ clean, raw, style, hits, consent }) => {
+      if (!(clean instanceof AudioBuffer) || !(raw instanceof AudioBuffer) ||
+          takes.some(take => take.raw === clean) || clean.numberOfChannels !== 1 ||
+          clean.sampleRate !== raw.sampleRate || clean.length !== raw.length) throw Error('input');
+      return { clean, style, hits, consent };
+    });
+    const clips = await Promise.all(selected.map(async ({ clean, ...metadata }) =>
+      ({ ...metadata, audio: await encode(clean) })));
     if (signal.aborted) throw Error('cancelled');
+    // 离线重采样是异步的。发送前再次确认三人授权仍然对应同一轮片段和风格。
+    if (!selected.every(({ clean, style }, i) => takes[i]?.consent === true &&
+        takes[i].clean === clean && takes[i].style === style)) throw Error('consent');
     const response = await fetch('/api/compose', {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Harmony-Route': service.route },
       body: JSON.stringify({ takes: clips, target }), cache: 'no-store', redirect: 'error', signal

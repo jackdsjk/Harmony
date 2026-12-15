@@ -10,11 +10,16 @@
   const feedback = document.querySelector('#feedback');
   const names = ['第一位', '第二位', '第三位'];
   const singers = names.map((_, i) => document.querySelector('#singer' + i));
-  const styles = { raw: '原声', polish: '人声润色', instrument: '八音盒' };
+  const kit = window.HarmonyKit;
+  const served = /^https?:$/.test(location.protocol);
+  const styles = { raw: '原声', clean: '降噪后', band: '真乐器', polish: '人声润色', instrument: '八音盒' };
+  const isStyle = value => ['band', 'polish', 'instrument'].includes(value);
   const tips = {
-    raw: '原声仅供对照，选一种风格再继续。',
-    polish: '保留你的音色，让音量更均匀。',
-    instrument: '把刚才的音高和节奏变成琴音。'
+    raw: '原声只留在本机。选一种演奏风格继续。',
+    band: '正在加载实录乐器，首次需要联网…',
+    clean: '降噪后用来识别和作曲。选一种演奏风格继续。',
+    polish: '轻降噪，微调哼唱的音准，保留你的音色。',
+    instrument: '用降噪后的声音，奏出八音盒的质感。'
   };
   const icon = name => `<svg class="icon" aria-hidden="true"><use href="#${name}"/></svg>`;
   const button = (action, symbol, label, type = 'primary') =>
@@ -38,7 +43,10 @@
 
   function clip(index) {
     const take = takes[index];
-    return take[take.style] ??= window.HarmonyTimbre[take.style](take.raw);
+    if (take.style === 'band' || !isStyle(take.style)) return take[take.style];
+    return take[take.style] ??= take.style === 'polish'
+      ? window.HarmonyTimbre.polish(window.HarmonyRetune.correct(take.clean, take.hits))
+      : window.HarmonyTimbre.instrument(take.clean);
   }
 
   function currentAudio() {
@@ -48,15 +56,19 @@
     return clip(screen === 'invite' ? (person === 1 ? 0 : target) : person);
   }
 
-  function saveTake(raw, style = 'polish') {
-    takes[person] = { raw, style, consent: false, hits: score.analyze(raw) };
+  function saveTake(raw) {
+    // 只在录音完成或确认文件选段后处理一次。风格和乐谱始终从同一份降噪结果出发。
+    const clean = window.HarmonyDenoise.clean(raw);
+    const toneHits = score.analyze(clean);
+    const style = served && !demo ? 'band' : 'polish';
+    takes[person] = { raw, clean, style, consent: false, hits: toneHits, toneHits };
     song = null;
   }
 
   function renderInvite() {
     const selected = takes[2]?.confirmed && person === 2;
     const prompts = [
-      ['一人一声，<br><span>凑首歌吧！</span>', '哼几个高低不同的音，让朋友的杯子唱出来。'],
+      ['一人一声，<br><span>凑首歌吧！</span>', served && !demo ? '说句「动次打次」，听真鼓打出你的节奏。' : '哼几个高低不同的音，让朋友的杯子唱出来。'],
       ['接上这一句！', demo ? '敲一下杯子，听它唱出刚才的旋律。' : '轻敲一下杯子，让余音响一会儿。'],
       ['你想接谁？', selected ? '点选另一位，保留第三段声音重新合奏。' : '点选一段试听，再录下你的回答。']
     ];
@@ -78,18 +90,21 @@
 
   function renderPreview() {
     const selected = takes[person].style;
-    const controls = Object.entries(styles).map(([style, name], i) =>
+    const controls = list => list.map(([style, symbol]) =>
       `<button data-action="style" data-style="${style}" aria-pressed="${selected === style}">
-       ${icon(['mic', 'shine', 'music'][i])}${name}</button>`).join('');
+       ${icon(symbol)}${styles[style]}</button>`).join('');
+    const options = [['polish', 'shine'], ['instrument', 'music']];
+    if (served && !demo) options.unshift(['band', 'drum']);
     return heading(['第一声有了！', '接得漂亮！', '三人到齐啦！'][person], tips[selected]) +
-      `<div class="styles" role="group" aria-label="声音风格">${controls}</div>` + player() +
+      `<div class="styles" role="group" aria-label="演奏风格">${controls(options)}</div>` + player() +
+      `<div class="references" role="group" aria-label="录音对照">对照试听${controls([['raw', 'mic'], ['clean', 'clean']])}</div>` +
       `<div class="actions">${person === 2 ? (online() ? button('next', 'shine', '生成合奏') : button('next', 'play', '一起听')) : button('next', 'arrow', '传给朋友')}
        <div class="extras">${secondary('discard', 'again', demo ? '再试一次' : '删除并重录')}
          <button class="link" data-action="audition">${person ? '试听问答' : '试听两小节'}</button>
        </div></div>`;
   }
 
-  function show(next, content, focus = true) {
+  function show(next, content, focus = true, autoplay = false) {
     stop();
     if (next !== 'trim') selection = null;
     audition = null;
@@ -106,7 +121,7 @@
     document.querySelector('#privacy').textContent = demo ? '合成示例 · 不使用麦克风或云端 AI' :
       !online() ? (sent ? '已切换本机音效 · 不再发送本轮录音' : '本机音效 · 不上传，清空或刷新即删除') :
       next === 'result' ? `${service.name} 作曲 · 本机演奏` :
-      next === 'preview' ? `本机试听 · 三人同意后才发送给 ${service.name}` : 'AI 作曲 · 仅限成人，三人同意后发送录音';
+      next === 'preview' ? `三人同意后才发送降噪片段给 ${service.name}` : 'AI 作曲 · 仅限成人，三人同意后发送降噪片段';
     if (screen === 'invite') content = renderInvite();
     if (screen === 'preview') content = renderPreview();
     if (screen === 'result') {
@@ -127,9 +142,8 @@
     }
     panel.innerHTML = content;
     if (next === 'preview') {
-      previewControls();
-      drawWave(currentAudio());
-      paintPlayer(0);
+      panel.querySelector('.description').setAttribute('aria-live', 'polite');
+      selectStyle(takes[person].style, autoplay);
     }
     if (next === 'result') {
       paintPlayer(0);
@@ -152,38 +166,84 @@
     if (focus) panel.querySelector('h1').focus({ preventScroll: true });
   }
 
-  // 风格按钮仅作本机试听。原声只供对照，不能带进合奏。
-  function selectStyle(style) {
+  // 原声和降噪后仅供对照。选定演奏风格后才能继续。
+  function previewTip(take) {
+    if (take.style !== 'band') return tips[take.style];
+    const pitch = n => ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'][n % 12] + (Math.floor(n / 12) - 1);
+    const events = take.events;
+    const same = events.every(e => e.voice === events[0].voice && e.midi);
+    const label = same ? kit.names[events[0].voice] + ' ' + events.map(e => pitch(e.midi)).join(' · ') :
+      events.map(e => kit.names[e.voice]).join(' · ');
+    return '本机识别 · ' + label;
+  }
+
+  function selectStyle(style, autoplay = true) {
     const take = takes[person];
     stop();
     audition = null;
     take.style = style;
-    take.confirmed = false;
-    take.consent = false;
-    if (person === 1 && style !== 'raw' && take.hits.length === 1 && takes[0]?.confirmed) {
+    if (autoplay) {
+      take.confirmed = false;
+      take.consent = false;
+    }
+    song = null;
+    panel.querySelectorAll('[data-style]').forEach(b => b.setAttribute('aria-pressed', b.dataset.style === style));
+    if (style === 'band') {
+      take.events ??= window.HarmonyRecognize.analyze(take.clean, take.toneHits);
+      take.hits = take.events;
+      if (!kit.ready()) {
+        previewControls();
+        panel.querySelector('.description').textContent = tips.band;
+        panel.querySelector('time').textContent = '加载中';
+        drawWave(null);
+        playbackButtons();
+        return loadKit(run, autoplay);
+      }
+      take.band ??= kit.preview(take.clean.sampleRate, take.events);
+    } else take.hits = take.toneHits;
+    if (autoplay && person === 1 && isStyle(style) && take.hits.length === 1 && takes[0]?.confirmed) {
       const pair = score.audition(takes, target, person);
       if (pair.melody) audition = pair;
     }
     previewControls();
-    song = null;
-    panel.querySelectorAll('[data-style]').forEach(b => b.setAttribute('aria-pressed', b.dataset.style === style));
     const description = panel.querySelector('.description');
     if (audition?.melody) description.textContent = relayTip();
-    else if (person === 1 && style !== 'raw') {
+    else if (person === 1 && isStyle(style) && style !== 'band') {
       const melody = new Set(takes[0].hits.map(h => h.midi).filter(Boolean)).size >= 2;
       description.textContent = melody ? '这次接节奏。想接旋律，试试只敲一下，留些余响。' :
         '第一段的音高变化不明显，试试接节奏。';
-    } else description.textContent = tips[style];
-    listen();
+    } else description.textContent = previewTip(take);
+    drawWave(currentAudio());
+    paintPlayer(0);
+    playbackButtons();
+    if (autoplay && !document.hidden && !modal.open) listen();
+  }
+
+  // 异步下载只持有序号。撤回或切换风格后，迟到的音源不能重新播放旧片段。
+  async function loadKit(ticket, autoplay) {
+    try {
+      await kit.load();
+    } catch {
+      if (ticket === run) {
+        panel.querySelector('.description').textContent = '音源加载失败，点「真乐器」重试或换个风格。';
+        panel.querySelector('time').textContent = '未加载';
+      }
+      return;
+    }
+    if (ticket === run) selectStyle('band', autoplay);
   }
 
   function relayTip() {
+    if (takes[person].style === 'band') return '本机试听 · 马林巴接住了第一位的旋律';
     return demo ? '本机试听 · 先听哼唱，再听杯子唱' : '本机试听 · 第一位的旋律，你的音色';
   }
 
   function previewControls() {
+    const style = takes[person].style;
+    const unavailable = style === 'band' && !takes[person].band;
+    panel.querySelector('[data-action="listen"]').disabled = unavailable;
     for (const button of panel.querySelectorAll('[data-action="next"],[data-action="audition"]')) {
-      button.disabled = takes[person].style === 'raw';
+      button.disabled = unavailable || !isStyle(style);
     }
     if (person === 1) {
       const relay = !!audition?.melody;
@@ -198,7 +258,7 @@
     const description = panel.querySelector('.description');
     if (audition?.melody) {
       audition = null;
-      description.textContent = tips[takes[person].style];
+      description.textContent = previewTip(takes[person]);
       previewControls();
       return listen();
     }
@@ -382,8 +442,7 @@
       capture = null;
       if (person === 0) demo = useExample;
       saveTake(raw);
-      show('preview');
-      selectStyle('polish');
+      show('preview', '', true, true);
     } catch (e) {
       if (signal.aborted) return;
       capture = null;
@@ -463,7 +522,7 @@
         ${button('dismiss', 'check', '先在本机玩')}`);
       return;
     }
-    dialog('创作模式', `<p>${service.name} 听取三段录音并写谱，网页按谱演奏。仅供成年人使用，每人试听后单独确认。</p>
+    dialog('创作模式', `<p>${service.name} 听取三段本机降噪后的录音并写谱，网页按谱演奏。仅供成年人使用，每人试听后单独确认。</p>
       <p>接收录音的服务为 <code>${service.host}</code>。</p>
       <p>本机试玩使用本机音效和固定编排，录音不会离开设备。示例也只在本机播放。</p>
       ${button('online', 'shine', service.name + ' 作曲')}${secondary('local', 'headset', '只在本机玩')}`);
@@ -484,8 +543,8 @@
   function askConsent() {
     const take = takes[person];
     dialog(`${names[person]}的录音`, `
-      <p class="take-info">${take.raw.duration.toFixed(1)} 秒 · ${styles[take.style]}</p>
-      <p>三人都同意后，Harmony 会将三段原始声音片段、声音特征、风格和接话选择发送至 <code>${service.host}</code>，由 ${service.name} 谱曲。每次重新生成都会再次发送，可能产生费用。</p>
+      <p class="take-info">${take.clean.duration.toFixed(1)} 秒 · ${styles[take.style]}</p>
+      <p>三人都同意后，Harmony 会将三段本机轻度降噪后的声音、音高、节奏、乐器初判、风格和接话选择发送至 <code>${service.host}</code>，由 ${service.name} 谱曲。${take.style === 'band' ? '模型会听录音，参考本机识别结果为每一拍选乐器。' : ''}原声仅在本机对照。每次重新生成都会再次发送，可能产生费用。</p>
       ${privacyNotice()}
       <p>请勿提交个人信息或敏感内容。清空仅删除本机副本，已发送的请求无法撤回。</p>
       ${button('consent', 'check', person === 2 ? '已满 18 岁，同意并生成' : '已满 18 岁，同意并继续')}
@@ -495,10 +554,11 @@
   function help() {
     dialog('三个人，一部手机', `
         <ol>
-          <li><b>1</b><div>哼一小段旋律<p>试试三个高低不同的音。录音最多 3 秒，也可以从文件里选一段。</p></div></li>
+          <li><b>1</b><div>录下你的节奏或旋律<p>录音或从文件选取最多 3 秒。试试「动次打次」，让底鼓、闭镲和军鼓演奏。也可以哼几声，让钢琴来弹。</p></div></li>
           <li><b>2</b><div>让杯子唱出来<p>第二位轻敲一下杯子。听到清晰的旋律和余响时，杯声会接着唱。敲多下就跟着节奏接。可以换风格或听原声对照。</p></div></li>
           <li><b>3</b><div>选个人回应<p>第三位选好要接的人再录一段。合奏时先听三段独奏，再听两人的问答。</p></div></li>
         </ol>
+        <p>${served ? '自己录音默认用「真乐器」，首次联网加载实录音源，不上传录音。' : '用本机服务打开网页可使用「真乐器」。'}真乐器按识别出的音符演奏，听不到原声。人声润色和八音盒会用到处理后的录音。</p>
         <p>${online() ? '所有人同意后，' + service.name + ' 会根据录音作曲。' : '当前只用本机音效和固定编排。'}合奏时点名字独听，点「静音」做对照。右上角可撤回一段或清空本轮。</p>
         ${button('dismiss', 'check', '知道了')}`);
   }
@@ -555,6 +615,7 @@
   }
 
   function advance() {
+    if (!isStyle(takes[person]?.style) || (takes[person].style === 'band' && !takes[person].band)) return;
     stop();
     if (online() && !takes[person].consent) return askConsent();
     takes[person].confirmed = true;
@@ -582,8 +643,9 @@
       b.setAttribute('aria-pressed', active);
       if (b.dataset.action === 'mute') b.textContent = active ? '恢复' : '静音';
     }
+    const voice = takes[id]?.style === 'band' ? song.voices[id].map(v => kit.names[v]).join('、') : styles[takes[id]?.style];
     panel.querySelector('.description').textContent = song.solo != null ?
-      `独听${names[id]} · ${styles[takes[id].style]}` : song.muted != null ?
+      `独听${names[id]} · ${voice}` : song.muted != null ?
         `${names[id]}已静音 · 其余声部继续` : `第三位回应了${names[target]} · 19.2 秒合奏`;
     if (resume) listen();
     else {
@@ -688,9 +750,13 @@
       case 'file': stop(); file.click(); break;
       case 'use-clip':
         stop();
-        saveTake(selection.clip);
-        show('preview');
-        selectStyle('polish');
+        try {
+          saveTake(selection.clip);
+        } catch (error) {
+          panel.querySelector('.description').textContent = failures[error.name] || '这段声音处理失败，换个位置试试。';
+          break;
+        }
+        show('preview', '', true, true);
         break;
       case 'compare': compare(); break;
       case 'sample': sample(b); break;
@@ -745,8 +811,7 @@
         stop();
         if (modal.open) modal.close();
         person = Number(b.dataset.id ?? 2);
-        show('preview');
-        selectStyle(takes[person].style);
+        show('preview', '', true, true);
         break;
       case 'target': {
         const id = Number(b.dataset.id);

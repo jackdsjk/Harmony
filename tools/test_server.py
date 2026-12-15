@@ -82,6 +82,26 @@ class SettingsTest(unittest.TestCase):
             listener.assert_not_called()
 
 
+class BandInputTest(unittest.TestCase):
+    def test_only_band_requires_voice_on_each_hit(self):
+        voices = ["hat", "piano", "kick", "snare", "marimba"]
+        hits = [{"ms": i * 20, "midi": 60, "level": 90, "voice": voice} for i, voice in enumerate(voices)]
+        take = {"audio": pcm(), "style": "band", "hits": hits, "consent": True}
+        self.assertEqual(server.validate_take(take)["hits"], hits)
+        for style in ["instrument", "polish"]:
+            with self.subTest(style=style), self.assertRaises(ValueError):
+                server.validate_take(dict(take, style=style))
+        for hit in hits:
+            with patch.dict(hit):
+                del hit["voice"]
+                with self.assertRaises(ValueError):
+                    server.validate_take(take)
+        for change in [{"voice": "vocal"}, {"voice": None}, {"voice": ["hat"]}, {"voice": 1},
+                       {"ms": True}, {"midi": 60.5}, {"level": 0}, {"text": "extra"}]:
+            with self.subTest(change=change), patch.dict(hits[0], change), self.assertRaises(ValueError):
+                server.validate_take(take)
+
+
 class ServerTest(unittest.TestCase):
     def setUp(self):
         self.compose = Mock(return_value={"groove": "swing"})
@@ -151,6 +171,54 @@ class ServerTest(unittest.TestCase):
         self.request(400, body=b"{")
         self.compose.assert_not_called()
 
+    def test_instrument_bank_same_origin_only(self):
+        path = "/api/instruments"
+        headers = {"X-Harmony-Kit": "1"}
+        self.service.api_key = ""
+        bank = {"kick": [{"midi": 36, "wav": pcm(samples=400, rate=44100)}]}
+        with patch.object(server.instruments, "load_bank", return_value=bank) as load:
+            for changes in [
+                {"X-Harmony-Kit": None}, {"X-Harmony-Kit": "0"}, {"Host": "other.invalid"},
+                {"Origin": "null"}, {"Origin": "https://other.invalid"},
+                {"Origin": None, "Sec-Fetch-Site": "same-site"},
+                {"Origin": None, "Sec-Fetch-Site": "cross-site"},
+            ]:
+                with self.subTest(changes=changes):
+                    self.assertEqual(self.request(403, path, "GET", headers | changes), {"error": "forbidden"})
+            self.request(404, path, "POST", headers)
+            load.assert_not_called()
+            # 浏览器发起同源 GET 可以不带 Origin，不依赖模型密钥或任何录音。
+            self.assertEqual(self.request(200, path, "GET", headers | {"Origin": None}), bank)
+            load.assert_called_once_with()
+            self.assertEqual(self.request(200, path, "GET", headers | {"Sec-Fetch-Site": "same-origin"}), bank)
+        self.compose.assert_not_called()
+
+    def test_instrument_scripts_are_served_without_loading_samples(self):
+        with patch.object(server.instruments, "load_bank") as load:
+            for script in ["kit.js", "recognize.js"]:
+                conn = HTTPConnection(self.host, timeout=3)
+                try:
+                    conn.request("GET", "/" + script)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.getheader("Content-Type"), "text/javascript; charset=utf-8")
+                    self.assertEqual(response.read(), (server.ROOT / "web" / script).read_bytes())
+                finally:
+                    conn.close()
+            load.assert_not_called()
+
+    def test_instrument_failure_is_private_and_retryable(self):
+        headers = {"X-Harmony-Kit": "1"}
+        bank = {"hat": [{"midi": 42, "wav": pcm(samples=400, rate=44100)}]}
+        failures = [ValueError("placeholder"), RuntimeError("placeholder")]
+        with patch.object(server.instruments, "load_bank", side_effect=[*failures, bank]) as load:
+            for _ in failures:
+                self.assertEqual(self.request(503, "/api/instruments", "GET", headers),
+                                 {"error": "instruments_unavailable"})
+            self.assertEqual(self.request(200, "/api/instruments", "GET", headers), bank)
+            self.assertEqual(load.call_count, 3)
+        self.compose.assert_not_called()
+
     def test_new_service_rejects_old_route_and_browser_configuration(self):
         old_route = self.request(200, "/api/status", "GET")["route"]
         self.doCleanups()
@@ -210,6 +278,20 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request(200), {"score": self.compose.return_value})
         expected = [{k: v for k, v in take.items() if k != "consent"} for take in self.takes]
         self.compose.assert_called_once_with(expected, 1, api_key="placeholder", model=server.MODEL, timeout=40)
+
+    def test_band_keeps_consent_and_hit_checks(self):
+        take = self.takes[1]
+        take["style"] = "band"
+        with patch.dict(take, consent=False):
+            self.assertEqual(self.request(403), {"error": "consent"})
+        with patch.dict(take["hits"][0], voice="hat"):
+            self.assertEqual(self.request(400), {"error": "input"})
+        self.compose.assert_not_called()
+        take["hits"][0]["voice"] = "hat"
+        take["hits"][1]["voice"] = "kick"
+        self.assertEqual(self.request(200), {"score": self.compose.return_value})
+        parts, _ = self.compose.call_args.args
+        self.assertEqual(parts[1], {k: v for k, v in take.items() if k != "consent"})
 
     def test_failures_do_not_echo_private_data_or_lock_service(self):
         with self.service.slot:

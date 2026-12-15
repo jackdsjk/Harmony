@@ -15,6 +15,7 @@ global.AudioBuffer = class {
 };
 require('../web/pitchy.js');
 require('../web/timbre.js');
+require('../web/backing.js');
 require('../web/score.js');
 
 function tone(starts, pitch, decay = 9, sampleRate = 24000, noise = 0) {
@@ -57,7 +58,7 @@ for (const rate of [16000, 44100, 48000]) {
   assert.equal(one[0].midi, 69);
 }
 
-const take = (raw, style) => ({ raw, style, hits: analyze(raw) });
+const take = (clean, style) => ({ clean, style, hits: analyze(clean) });
 const takes = [
   take(tone([0, .6, 1.2], 330, 4), 'polish'),
   take(tone([.1, .7], 784), 'instrument'),
@@ -98,7 +99,7 @@ assert.ok(audible(first.stems[1], 8.4 + .6));
 assert.ok(audible(first.stems[2], 12 + 1.2));
 assert.ok(!audible(second.stems[2], 12 + 1.2));
 assert.deepEqual(segment(first.stems[2], 4.8), segment(second.stems[2], 4.8));
-const offline = takes.map(({ raw, style }) => ({ raw, style }));
+const offline = takes.map(({ clean, style }) => ({ clean, style }));
 const sample = local(offline, 1);
 assert.equal(sample.mix.duration, 19.2);
 assert.ok(audible(sample.stems[1], 9.6));

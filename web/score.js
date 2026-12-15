@@ -1,6 +1,7 @@
-// 云端乐谱的演奏器。仅使用本轮音频，既不补写缺失的声部，也不缓存生成结果。
+// 本机和云端共用的乐谱演奏器。真乐器只按谱演奏，其余两种风格使用本轮降噪片段。
 (() => {
   const { strikes, pitchReader, ringPitch, polish } = window.HarmonyTimbre;
+  const { accompany } = window.HarmonyBacking;
   const tau = Math.PI * 2;
   const hz = midi => 440 * 2 ** ((midi - 69) / 12);
   const bar = 2.4; // 100 BPM，4/4
@@ -16,9 +17,9 @@
     return 69 + 12 * Math.log2(mid / 440);
   }
 
-  function analyze(raw) {
-    const src = raw.getChannelData(0);
-    const rate = raw.sampleRate;
+  function analyze(clean) {
+    const src = clean.getChannelData(0);
+    const rate = clean.sampleRate;
     let peak = 0, clipped = 0;
     for (let i = 0; i < src.length; i++) {
       if (Math.abs(src[i]) > Math.abs(src[peak])) peak = i;
@@ -29,7 +30,7 @@
     const events = strikes(src, rate);
     const pitchAt = pitchReader(src, rate);
     // WAV 上传前重采样至 16 kHz，音头须始终落在其末帧之前。
-    const lastMs = Math.max(0, Math.min(2999, Math.floor(raw.duration * 1000) - 1));
+    const lastMs = Math.max(0, Math.min(2999, Math.floor(clean.duration * 1000) - 1));
     // 极短的一次点击可能落在整帧能量阈值以下，保留峰值前的起音。
     if (!events.length) events.push({ start: Math.max(0, peak - Math.round(.01 * rate)) });
     const energy = (start, stop) => {
@@ -58,14 +59,14 @@
       const ms = Math.min(lastMs, Math.round(1000 * start / rate));
       // 非整数泛音消退时，周期检测会突然换音。若无新起音且共振峰没变，仍是同一次敲击。
       if (last && !attack) {
-        const ring = ringPitch(raw, ms);
-        if (ring && Math.abs(ring - ringPitch(raw, last.ms)) < .5) continue;
+        const ring = ringPitch(clean, ms);
+        if (ring && Math.abs(ring - ringPitch(clean, last.ms)) < .5) continue;
       }
       hits.push({ ms, midi, level: Math.sqrt(after) });
     }
     if (!hits.length) hits.push({ ms: Math.min(lastMs, Math.floor(1000 * peak / rate)), midi: 0, level: 1 });
     if (hits.length === 1) {
-      const ring = Math.round(ringPitch(raw, hits[0].ms));
+      const ring = Math.round(ringPitch(clean, hits[0].ms));
       if (ring) hits[0].midi = ring;
     }
     hits.sort((a, b) => b.level - a.level);
@@ -75,10 +76,10 @@
     ).sort((a, b) => a.ms - b.ms);
   }
 
-  // 每个音头只解析一次。测量原录音的高频分量，给八音盒保留实物的明暗与冲击感。
-  function prepare({ raw, hits }, spoken) {
-    const rate = raw.sampleRate;
-    const src = polish(raw).getChannelData(0);
+  // 每个音头只解析一次。测量降噪片段的高频分量，给八音盒保留实物的明暗与冲击感。
+  function prepare({ clean, hits }, spoken) {
+    const rate = clean.sampleRate;
+    const src = polish(clean).getChannelData(0);
     if (spoken) {
       // 语音保留为整句，裁掉首尾低电平并留少量气口，不能按音头拆字。
       let peak = .01, begin = 0, end = src.length;
@@ -86,13 +87,13 @@
       while (begin < end && Math.abs(src[begin]) < peak * .035) begin++;
       while (end > begin && Math.abs(src[end - 1]) < peak * .035) end--;
       const margin = Math.round(rate * .02);
-      return { rate, samples: src.subarray(Math.max(0, begin - margin), Math.min(raw.length, end + margin)),
+      return { rate, samples: src.subarray(Math.max(0, begin - margin), Math.min(clean.length, end + margin)),
         gain: Math.min(12, .64 / peak) };
     }
-    const pitchAt = pitchReader(raw.getChannelData(0), rate);
+    const pitchAt = pitchReader(clean.getChannelData(0), rate);
     return hits.map(({ ms, midi }, i) => {
       const begin = Math.round(ms * rate / 1000);
-      const end = hits[i + 1] ? Math.round(hits[i + 1].ms * rate / 1000) : raw.length;
+      const end = hits[i + 1] ? Math.round(hits[i + 1].ms * rate / 1000) : clean.length;
       const samples = src.subarray(begin, end);
       let peak = .01, energy = 0, high = 0;
       for (let j = 0; j < samples.length; j++) {
@@ -102,7 +103,7 @@
         high += (value - (samples[j - 1] || 0)) ** 2;
       }
       const edge = Math.min(1, Math.sqrt(high / (energy || 1)) * rate / 12000);
-      const ring = hits.length === 1 ? ringPitch(raw, ms) : 0;
+      const ring = hits.length === 1 ? ringPitch(clean, ms) : 0;
       const tuning = ring || (midi && (pitch(pitchAt, begin, rate) || midi));
       return { rate, samples, edge, tuning, ring, gain: Math.min(30, .9 / peak) };
     });
@@ -124,16 +125,16 @@
   }
 
   // 第一位给旋律，第二位给单次敲击。独奏和第三位选人接话始终使用各自的原谱。
-  function melodyReply(lead, reply, grains) {
-    if (grains.length !== 1 || !grains[0].ring) return null;
+  function melodyReply(lead, reply, ring) {
+    if (!ring) return null;
     if (lead.kind && (lead.kind !== 'sung' || reply.kind !== 'object')) return null;
     const pitches = lead.notes.map(n => n.midi);
     if (new Set(pitches).size < 2 || lead.notes.some(n => n.echo || n.unpitched)) return null;
     // 整句移到杯声附近，逐音选择最近的八度会让上行变成下行。
     const center = (Math.max(...pitches) + Math.min(...pitches)) / 2;
-    const shift = 12 * Math.round((Math.min(92, grains[0].ring) - center) / 12);
+    const shift = 12 * Math.round((Math.min(92, ring) - center) / 12);
     const notes = lead.notes.map(({ step, midi, velocity }) =>
-      ({ step, midi: midi + shift, velocity, source: 0 }));
+      ({ step, midi: midi + shift, velocity, source: 0, voice: reply.notes[0].voice }));
     return { ...reply, notes, melody: true };
   }
 
@@ -195,23 +196,16 @@
     return result;
   }
 
-  function accompany(dst, rate, start, chord, groove, duration = bar) {
-    const root = hz(chord.root);
-    const third = { major: 4, minor: 3, sus2: 2, sus4: 5 }[chord.mood];
-    const middle = hz(chord.root + third);
-    const fifth = hz(chord.root + 7);
-    for (let i = 0; i < Math.round(rate * duration); i++) {
-      const t = i / rate;
-      const beat = (i % Math.round(rate * .6)) / rate;
-      const attack = Math.min(1, beat * 120, Math.max(0, .6 - beat) * 50);
-      const phase = tau * t;
-      const keys = Math.sin(phase * 2 * root) + Math.sin(phase * 2 * middle) + Math.sin(phase * 2 * fifth);
-      const sustain = groove === 'pulse' ? attack * Math.exp(-beat * 4) : Math.exp(-t * 1.3);
-      const bass = Math.sin(phase * root) * attack * Math.exp(-beat * 4);
-      const kick = Math.sin(tau * (beat * 51 + 1 - Math.exp(-beat * 50))) * Math.exp(-beat * 24);
-      dst[start + i] += (.045 * keys * sustain + .1 * bass + .11 * kick) *
-        Math.min(1, t * 120, (duration - t) * 30);
+  function performer(rate, take, part, groove) {
+    if (take.style === 'band') {
+      const first = part.notes[0];
+      const ring = take.hits.length === 1 && first.voice === 'marimba' ? first.midi : 0;
+      return { ring, play: (p, rhythm, duration) => window.HarmonyKit.phrase(rate, p, groove, rhythm, duration) };
     }
+    const instrument = take.style === 'instrument';
+    const grains = prepare(take, part.kind === 'speech' && !instrument);
+    const ring = grains.length === 1 && grains[0].ring;
+    return { ring, play: (p, rhythm, duration) => phrase(rate, grains, instrument, p, groove, rhythm, duration) };
   }
 
   function buffer(rate, bars) {
@@ -219,16 +213,17 @@
   }
 
   // 仅供本机试听与示例，不参与云端合奏。按起音落在最近的十六分音符上。
-  function localPart(hits) {
+  function localPart(hits, events) {
     const span = Math.max(2100, hits.at(-1).ms - hits[0].ms);
     let previous = -1;
     const notes = hits.map(({ ms, midi, level }, n) => {
       const at = Math.round(14 * (ms - hits[0].ms) / span);
       previous = Math.min(16 - hits.length + n, Math.max(previous + 1, at));
+      if (events) return { step: previous, source: n, midi, voice: events[n].voice, unpitched: !midi, velocity: level };
       return { step: previous, source: n, midi: midi || [67, 69, 72, 69][n % 4],
         unpitched: !midi, velocity: 45 + level * .5 };
     });
-    if (notes.length === 1) {
+    if (!events && notes.length === 1) {
       // 单次起音保留一个主重音，后两个弱音沿用同一音色，发展出简短的旋律。
       const root = notes[0].midi;
       const direction = root > 76 ? -1 : 1;
@@ -238,33 +233,43 @@
     return { notes, brightness: 50, decay: 55 };
   }
 
+  // 本机编排跟随第一个有明确音高的素材移调。鼓点不参与定调。
+  function tonic(clips) {
+    const pitch = clips.flatMap(t => t.hits).find(h => h.midi)?.midi || 60;
+    return 43 + (pitch - 7) % 12;
+  }
+
   function local(takes, target) {
-    const clips = takes.map(t => ({ ...t, hits: t.hits || analyze(t.raw) }));
+    const clips = takes.map(t => ({ ...t, hits: t.hits || analyze(t.clean) }));
+    const key = tonic(clips);
     return render(clips, target, {
-      parts: clips.map(t => localPart(t.hits)),
+      parts: clips.map(t => localPart(t.hits, t.style === 'band' && t.events)),
       chords: [48, 45, 41, 43, 48, 45, 43, 48].map(root =>
-        ({ root, mood: root === 45 ? 'minor' : 'major' })),
+        ({ root: root + key - 48, mood: root === 45 ? 'minor' : 'major' })),
       groove: 'straight'
     });
   }
 
   function audition(takes, target, respondent) {
     const start = respondent === 2 ? target : 0;
-    const rate = Math.min(48000, takes[start].raw.sampleRate);
+    const rate = Math.min(48000, takes[start].clean.sampleRate);
     const result = buffer(rate, 2);
     const dst = result.getChannelData(0);
+    const pair = [start, respondent].map(id => {
+      const t = takes[id];
+      return { ...t, hits: t.hits || analyze(t.clean) };
+    });
+    const strike = pair.some(t => t.style === 'band') ? window.HarmonyKit.strike : null;
     let lead, reply;
-    for (const [i, id] of [start, respondent].entries()) {
-      const take = takes[id];
-      const hits = take.hits || analyze(take.raw);
-      const part = localPart(hits);
+    for (const [i, take] of pair.entries()) {
+      const part = localPart(take.hits, take.style === 'band' && take.events);
       lead ??= part;
-      const grains = prepare({ raw: take.raw, hits });
-      if (i === 1 && respondent === 1) reply = melodyReply(lead, part, grains);
-      const samples = phrase(rate, grains, take.style === 'instrument', reply || part, 'straight', lead.notes);
+      const { ring, play } = performer(rate, take, part, 'straight');
+      if (i === 1 && respondent === 1) reply = melodyReply(lead, part, ring);
+      const samples = play(reply || part, lead.notes);
       const at = Math.round(i * bar * rate);
       dst.set(samples, at);
-      accompany(dst, rate, at, { root: 48, mood: 'sus2' }, 'straight');
+      accompany(dst, rate, i * bar, { root: tonic(pair), mood: 'sus2' }, 'straight', bar, i, null, strike);
     }
     for (let i = 0; i < dst.length; i++) dst[i] = .94 * Math.tanh(dst[i] * 1.25);
     return { buffer: result, melody: !!reply };
@@ -273,25 +278,24 @@
   const preview = (...args) => audition(...args).buffer;
 
   function render(takes, target, score) {
-    const rate = Math.min(48000, takes[0].raw.sampleRate);
+    const rate = Math.min(48000, takes[0].clean.sampleRate);
     const frame = t => Math.round(t * rate);
     const { parts, groove, chords } = score;
     const backing = new Float32Array(frame(bar * 8));
+    const strike = takes.some(t => t.style === 'band') ? window.HarmonyKit.strike : null;
     chords.forEach((chord, b) => {
-      if (b < 7) accompany(backing, rate, frame(b * bar), chord, groove);
-      else accompany(backing, rate, frame(18.6), chord, groove, .6);
+      const last = b === 7;
+      accompany(backing, rate, last ? 18.6 : b * bar, chord, groove, last ? .6 : bar, b, chords[b - 1], strike);
     });
     let reply;
     const stems = takes.map((take, i) => {
       const stem = buffer(rate, 8);
       const track = stem.getChannelData(0);
-      const grains = prepare(take, parts[i].kind === 'speech' && take.style !== 'instrument');
-      const play = (part, rhythm, duration) =>
-        phrase(rate, grains, take.style === 'instrument', part, groove, rhythm, duration);
+      const { ring, play } = performer(rate, take, parts[i], groove);
       const solo = play(parts[i]);
       track.set(solo, frame(i * bar));
       // 第四小节一问一答，各两拍。第五、六小节完整呈现选中的节奏与第三人的回应。
-      if (i === 1) reply = melodyReply(parts[0], parts[1], grains);
+      if (i === 1) reply = melodyReply(parts[0], parts[1], ring);
       if (i < 2) track.set(play(reply || parts[i], parts[0].notes, 1.2), frame(7.2 + 1.2 * i));
       if (i === target) track.set(solo, frame(9.6));
       if (i === 2) track.set(play(parts[i], parts[target].notes), frame(12));
@@ -317,7 +321,8 @@
       for (let i = 0; i < dst.length; i++) dst[i] = .94 * Math.tanh(dst[i] * 1.25);
       return mix;
     }
-    return { mix: mixWithout(-1), stems, mixWithout, melody: !!reply };
+    const voices = parts.map(part => [...new Set(part.notes.map(n => n.voice))]);
+    return { mix: mixWithout(-1), stems, mixWithout, melody: !!reply, voices };
   }
 
   window.HarmonyScore = { analyze, render, audition, preview, local };
