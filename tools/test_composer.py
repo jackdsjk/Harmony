@@ -199,6 +199,28 @@ class ComposerTest(unittest.TestCase):
             with patch.dict(part, kind=kind, notes=part["notes"][:1]):
                 self.assertEqual(self.request(_response(self.score)), self.score)
 
+    def test_melody_reply_keeps_separate_solos(self):
+        hum, cup, _ = self.score["parts"]
+        for hit, note, midi in zip(self.takes[0]["hits"], hum["notes"], [64, 69, 67]):
+            hit["midi"] = note["midi"] = midi
+        self.takes[1]["hits"] = [{"ms": 120, "midi": 79, "level": 100}]
+        cup.update(brightness=85, decay=62, notes=[dict(cup["notes"][0], midi=79)])
+        for provider, compose in [
+            ("astra", lambda: self.astra(_astra_response(self.score))),
+            ("gemini", lambda: self.request(_response(self.score), target=0)),
+        ]:
+            with self.subTest(provider=provider):
+                self.assertEqual(compose(), self.score)
+                payload = json.loads(self.open.call_args.args[0].data)
+                prompt = (payload["instructions"] if provider == "astra" else
+                          payload["systemInstruction"]["parts"][0]["text"])
+                self.assertIn("1 号的音色复奏 0 号的旋律和节奏", prompt)
+                self.assertIn("1 号仍写自己的独奏", prompt)
+                # 复奏只在演奏器发生，不能把哼唱的音头索引写进单击声部。
+                with patch.dict(cup["notes"][0], source=1):
+                    with self.assertRaisesRegex(composer.CompositionError, "^invalid_score$"):
+                        compose()
+
     def test_untrusted_output(self):
         self.failure("unusable", _response({"error": "unusable"}))
         for body in [b"not json", b"{}", b'{"candidates":[]}', b"x" * 131073,

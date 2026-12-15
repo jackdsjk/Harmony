@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 
 from playwright.sync_api import sync_playwright
 
-from check_web import FIXTURE
+from check_web import CHROME_ARGS, FIXTURE
 import composer
 from server import create_server
 
@@ -364,6 +364,43 @@ def check(browser, *, gemini=False):
             assert len(requests) == len(calls) == 8
             assert requests == [(url + "api/compose", [True] * 3)] * 8
             assert calls[-1] == (0, ["instrument", "polish", "polish"])
+
+            # 从文件选取三音哼唱和单击。两人接力只在本机试听，三人同意后才按模型谱复奏。
+            page.reload()
+            for i, pitches in enumerate([(261.63, 329.63, 440), (1046.5,)]):
+                state("invite")
+                pcm = bytearray(32000 * 2)
+                for j, hz in enumerate(pitches):
+                    for n in range(7200):
+                        t = n / 16000
+                        value = math.sin(2 * math.pi * hz * t) * math.exp(-(8 if i else 1) * t)
+                        struct.pack_into("<h", pcm, 2 * (1600 + j * 9600 + n), int(12000 * value))
+                data = BytesIO()
+                with wave.open(data, "wb") as wav:
+                    wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                    wav.writeframes(pcm)
+                page.locator("input[type=file]").set_input_files({
+                    "name": "local.wav", "mimeType": "audio/wav", "buffer": data.getvalue()})
+                state("preview")
+                if i:
+                    assert page.locator(".player.relay").count() == 1
+                    assert page.locator('[data-action="listen"]').get_attribute("aria-label") == "暂停两小节预览"
+                    tap("audition")
+                    tap("audition")
+                    assert "本机试听" in page.locator(".description").inner_text()
+                ask_consent(8)
+                tap("consent")
+            state("invite")
+            select_clip()
+            ask_consent(8)
+            tap("consent")
+            state("result")
+            assert len(calls) == len(requests) == 9
+            page.locator(".timeline input").evaluate("""slider => {
+                slider.value = '8.7';
+                slider.dispatchEvent(new Event('input'));
+            }""")
+            assert "第二位 · 复奏旋律" in page.locator(".playing-part").inner_text()
             if not gemini:
                 # 模拟中转拒绝音频、乐谱残缺和服务重启，不允许降级到其他模型。
                 with patch.object(build.return_value, "open") as transport:
@@ -402,7 +439,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with sync_playwright() as pw:
         engine = (pw.webkit.launch() if args.webkit
-                  else pw.chromium.launch(channel="chrome", args=["--use-fake-device-for-media-stream"]))
+                  else pw.chromium.launch(channel="chrome", args=CHROME_ARGS))
         try:
             check(engine, gemini=args.gemini)
         finally:

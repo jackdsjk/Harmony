@@ -249,6 +249,11 @@ dialog .primary { margin-top: 22px; width: 100%; height: 56px; font-size: 18px; 
 .styles button[aria-pressed="true"] { background: var(--ink); color: white; }
 .styles button[aria-pressed="true"] .icon { color: var(--accent); }
 .styles + .player { margin-top: 15px; }
+.player.relay .timeline {
+  background: linear-gradient(to right, #dcf6b1 49.5%, transparent 49.5% 50.5%, #e2d9ff 50.5%);
+  border-radius: 12px;
+}
+.player.relay .wave { padding: 0 5px; }
 .meter { gap: 15px; }
 .meter .wave { mask-image: none; color: #ce4734; }
 .wave i { height: 7%; min-height: 3px; }

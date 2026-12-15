@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL = "gemini-3.6-flash"
 ASTRA_MODEL = "gpt-6.3-astra"
 STATIC = {"index.html", "style.css", "app.js", "sounds.js", "microphone.js",
-          "timbre.js", "score.js", "cloud.js"}
+          "pitchy.js", "timbre.js", "score.js", "cloud.js"}
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
 
 

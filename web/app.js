@@ -44,7 +44,7 @@
   function currentAudio() {
     if (screen === 'trim') return selection.clip;
     if (screen === 'result') return track;
-    if (audition) return audition;
+    if (audition) return audition.buffer;
     return clip(screen === 'invite' ? (person === 1 ? 0 : target) : person);
   }
 
@@ -56,8 +56,8 @@
   function renderInvite() {
     const selected = takes[2]?.confirmed && person === 2;
     const prompts = [
-      ['一人一声，<br><span>凑首歌吧！</span>', online() ? '哼一句，敲一下。让 AI 用你们的声音谱曲。' : '哼一句，敲一下。三个人传一圈就能听合奏。'],
-      ['接上这一句！', demo ? '用两声杯响回应第一位。' : '敲两下杯子，或哼一小段来回应朋友。'],
+      ['一人一声，<br><span>凑首歌吧！</span>', '哼几个高低不同的音，让朋友的杯子唱出来。'],
+      ['接上这一句！', demo ? '敲一下杯子，听它唱出刚才的旋律。' : '轻敲一下杯子，让余音响一会儿。'],
       ['你想接谁？', selected ? '点选另一位，保留第三段声音重新合奏。' : '点选一段试听，再录下你的回答。']
     ];
     const choices = person !== 2 ? '' : `<div class="choices">${[0, 1].map(id => `
@@ -160,24 +160,52 @@
     take.style = style;
     take.confirmed = false;
     take.consent = false;
+    if (person === 1 && style !== 'raw' && take.hits.length === 1 && takes[0]?.confirmed) {
+      const pair = score.audition(takes, target, person);
+      if (pair.melody) audition = pair;
+    }
     previewControls();
     song = null;
     panel.querySelectorAll('[data-style]').forEach(b => b.setAttribute('aria-pressed', b.dataset.style === style));
-    panel.querySelector('.description').textContent = tips[style];
+    const description = panel.querySelector('.description');
+    if (audition?.melody) description.textContent = relayTip();
+    else if (person === 1 && style !== 'raw') {
+      const melody = new Set(takes[0].hits.map(h => h.midi).filter(Boolean)).size >= 2;
+      description.textContent = melody ? '这次接节奏。想接旋律，试试只敲一下，留些余响。' :
+        '第一段的音高变化不明显，试试接节奏。';
+    } else description.textContent = tips[style];
     listen();
+  }
+
+  function relayTip() {
+    return demo ? '本机试听 · 先听哼唱，再听杯子唱' : '本机试听 · 第一位的旋律，你的音色';
   }
 
   function previewControls() {
     for (const button of panel.querySelectorAll('[data-action="next"],[data-action="audition"]')) {
       button.disabled = takes[person].style === 'raw';
     }
+    if (person === 1) {
+      const relay = !!audition?.melody;
+      panel.querySelector('h1').textContent = relay ? (demo ? '杯子唱起来了！' : '接住旋律了！') : '接得漂亮！';
+      panel.querySelector('.player').classList.toggle('relay', relay);
+      panel.querySelector('[data-action="audition"]').textContent = relay ? '单听第二位' : '听两人接力';
+    }
   }
 
   function auditionPair() {
     stop();
-    audition = score.preview(takes, target, person);
-    panel.querySelector('.description').textContent = person ?
-      `本机预览 · ${names[person]}回应${names[person === 1 ? 0 : target]}` : '本机预览 · 听听你的两小节';
+    const description = panel.querySelector('.description');
+    if (audition?.melody) {
+      audition = null;
+      description.textContent = tips[takes[person].style];
+      previewControls();
+      return listen();
+    }
+    audition = score.audition(takes, target, person);
+    if (screen === 'preview') previewControls();
+    const labels = ['听听你的两小节', '这次跟着第一位的节奏接', `第三位回应${names[target]}`];
+    description.textContent = audition.melody ? relayTip() : '本机试听 · ' + labels[person];
     listen();
   }
 
@@ -188,7 +216,8 @@
       const bar = Math.floor(t / 2.4);
       active = [0, 1, 2, t < 8.4 ? 0 : 1, target, 2, 3, t < 18.6 ? -1 : 3][bar];
       const caption = panel.querySelector('.playing-part');
-      const label = active === -1 ? '留白' : active === 3 || active === undefined ? '三人合奏' :
+      const label = song.melody && bar === 3 ? (active === 0 ? '第一位 · 起句' : '第二位 · 复奏旋律') :
+        active === -1 ? '留白' : active === 3 || active === undefined ? '三人合奏' :
         `${names[active]} · ${bar === 5 ? '回应' : styles[takes[active].style]}`;
       if (caption.textContent !== label) caption.textContent = label;
     }
@@ -466,8 +495,8 @@
   function help() {
     dialog('三个人，一部手机', `
         <ol>
-          <li><b>1</b><div>随手录一声<p>可以哼一句，也可以敲一下杯子。录音最多 3 秒，也可以从音频文件里选一段。</p></div></li>
-          <li><b>2</b><div>挑个声音传给朋友<p>原声只供对照。选人声润色或八音盒，听听本机效果，传给下一位。</p></div></li>
+          <li><b>1</b><div>哼一小段旋律<p>试试三个高低不同的音。录音最多 3 秒，也可以从文件里选一段。</p></div></li>
+          <li><b>2</b><div>让杯子唱出来<p>第二位轻敲一下杯子。听到清晰的旋律和余响时，杯声会接着唱。敲多下就跟着节奏接。可以换风格或听原声对照。</p></div></li>
           <li><b>3</b><div>选个人回应<p>第三位选好要接的人再录一段。合奏时先听三段独奏，再听两人的问答。</p></div></li>
         </ol>
         <p>${online() ? '所有人同意后，' + service.name + ' 会根据录音作曲。' : '当前只用本机音效和固定编排。'}合奏时点名字独听，点「静音」做对照。右上角可撤回一段或清空本轮。</p>

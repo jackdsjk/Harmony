@@ -41,32 +41,55 @@
     return output;
   }
 
-  // 简化 YIN。短窗内寻找归一化差分的第一个深谷，非周期声音不强判音高。
-  function pitchAt(samples, start, rate) {
-    const end = Math.min(samples.length, start + Math.round(rate * 0.04));
-    const maxLag = Math.min(Math.floor(rate / 80), Math.floor((end - start) / 2));
-    let sum = 0, previous = 1;
-    for (let lag = 1; lag <= maxLag; lag++) {
-      let diff = 0;
-      for (let i = start; i < end - maxLag; i++) {
-        const delta = samples[i] - samples[i + lag];
-        diff += delta * delta;
-      }
-      sum += diff;
-      const normalized = sum ? diff * lag / sum : 1;
-      if (lag - 1 >= rate / 900 && previous < 0.14 && previous < normalized) {
-        return rate / (lag - 1);
-      }
-      previous = normalized;
+  // 只在分析同一个片段的各帧之间复用 Pitchy 的工作区，避免在全局保留录音。
+  function pitchReader(samples, rate) {
+    const size = Math.round(rate * .04);
+    const detector = window.HarmonyPitch.PitchDetector.forFloat32Array(size);
+    detector.minVolumeAbsolute = .002;
+    return start => {
+      if (start + size > samples.length) return 0;
+      const [hz, clarity] = detector.findPitch(samples.subarray(start, start + size), rate);
+      return clarity >= .82 && hz >= 75 && hz <= 4186 ? hz : 0;
+    };
+  }
+
+  // 杯子的泛音未必是整数倍。用敲击后的主共振调音，排除持续发声和没有明显峰值的杂响。
+  function ringPitch(raw, ms) {
+    const src = raw.getChannelData(0);
+    const rate = raw.sampleRate;
+    const start = Math.round(rate * (ms / 1000 + .012));
+    const n = Math.min(src.length - start, Math.round(.064 * rate));
+    if (n < .032 * rate) return 0;
+    const size = 2 ** Math.ceil(Math.log2(2 * n));
+    const fft = new window.HarmonyPitch.FFT(size);
+    const frame = new Float32Array(size);
+    const late = start + Math.round(rate * .18);
+    let energy = 0, tail = 0;
+    for (let i = 0; i < n; i++) {
+      const weight = .5 - .5 * Math.cos(tau * i / n);
+      frame[i] = src[start + i] * weight;
+      energy += frame[i] ** 2;
+      tail += ((src[late + i] || 0) * weight) ** 2;
     }
-    return 0;
+    if (energy < n * .000001 || tail > .6 * energy) return 0;
+    const spectrum = fft.createComplexArray();
+    fft.realTransform(spectrum, frame);
+    const power = k => spectrum[2 * k] ** 2 + spectrum[2 * k + 1] ** 2;
+    const end = Math.min(size / 2 - 1, Math.floor(4186 * size / rate));
+    let peak = Math.ceil(100 * size / rate);
+    for (let k = peak + 1; k <= end; k++) if (power(k) > power(peak)) peak = k;
+    // Hann 窗下纯正弦的峰值功率约为总能量乘以 n/3。峰太弱就只跟节奏。
+    const left = power(peak - 1), mid = power(peak), right = power(peak + 1);
+    if (mid < .13 * energy * n || mid <= left || mid <= right) return 0;
+    const offset = .5 * (left - right) / (left - 2 * mid + right);
+    return 69 + 12 * Math.log2((peak + offset) * rate / size / 440);
   }
 
   const scale = [60, 62, 64, 67, 69, 72, 74, 76, 79, 81, 84, 86, 88];
 
   function strikes(src, rate) {
-    // 降到约 8 kHz 估算基频，起音与响度仍取自原始采样。
-    const stride = Math.max(1, Math.round(rate / 8000));
+    // 降到约 12 kHz 分音，起音与响度仍取自原始采样。
+    const stride = Math.max(1, Math.round(rate / 12000));
     const mono = new Float32Array(Math.ceil(src.length / stride));
     const hop = Math.round(0.02 * rate);
     const energy = new Float32Array(Math.ceil(src.length / hop));
@@ -75,6 +98,7 @@
       energy[Math.floor(i / hop)] += src[i] * src[i];
     }
     const loudest = Math.max(...energy);
+    const pitchAt = pitchReader(mono, rate / stride);
     const threshold = Math.max(hop * 0.003 ** 2, loudest * 0.006);
     const events = [];
     let candidate, stable = 0, quiet = 0;
@@ -89,7 +113,7 @@
       const last = events.at(-1);
       const attack = !last || quiet >= 2 || power > 4 * energy[frame - 1];
       quiet = 0;
-      const hz = pitchAt(mono, Math.floor(start / stride), rate / stride);
+      const hz = pitchAt(Math.floor(start / stride));
       // 哼唱升一个八度后吸附到五声音阶。敲击无稳定音高时由过零率决定音区。
       let crossings = 0;
       if (!hz) {
@@ -99,11 +123,14 @@
       }
       const midi = hz ? 81 + 12 * Math.log2(hz / 440) : 60 + 4 * Math.log2(1 + crossings);
       const key = scale.reduce((a, b) => Math.abs(a - midi) <= Math.abs(b - midi) ? a : b);
-      stable = hz && key === candidate ? stable + 1 : 1;
-      candidate = key;
-      const changed = stable >= 3 && key !== last?.key && Math.abs(midi - last.key) > 1.4;
+      // 在吸附五声音阶前按半音判断连唱。跳过起音时的短滑音和颤动。
+      const detected = hz ? Math.round(midi) : 0;
+      stable = detected && detected === candidate ? stable + 1 : 1;
+      candidate = detected;
+      if (last && start - last.start < rate * .12 && stable >= 3) last.detected = detected;
+      const changed = stable >= 4 && detected !== last?.detected;
       if ((attack || changed) && (!last || start - last.start >= rate * 0.12)) {
-        events.push({ start, key, volume: 0.36 * Math.pow(power / loudest, 0.25) });
+        events.push({ start, key, detected, attack, volume: 0.36 * Math.pow(power / loudest, 0.25) });
         stable = 0;
       }
     }
@@ -130,5 +157,5 @@
     return output;
   }
 
-  window.HarmonyTimbre = { polish, instrument, strikes, pitchAt };
+  window.HarmonyTimbre = { polish, instrument, strikes, pitchReader, ringPitch };
 })();

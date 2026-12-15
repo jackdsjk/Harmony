@@ -58,6 +58,8 @@ FIXTURE = r"""(() => {
 })();"""
 
 URL = (Path(__file__).resolve().parents[1] / "web" / "index.html").as_uri()
+# 避免 Chrome 的崩溃报告进程在测试结束后继续占用 Playwright 的管道。
+CHROME_ARGS = ["--use-fake-device-for-media-stream", "--disable-crashpad-for-testing"]
 
 
 def check(browser, width, height, live=False):
@@ -131,6 +133,25 @@ def check(browser, width, height, live=False):
     tap("next")
     tap("listen")
     record()
+    if not live:
+        # 单次杯响与哼唱自动接力。原声和单听仍然可用，不会把两人的预览当作下一段素材。
+        assert page.locator(".player.relay").count() == 1
+        assert "杯子" in page.locator("h1").inner_text()
+        page.wait_for_selector("#singer0.live")
+        tap("audition")
+        assert not page.locator(".player.relay").count()
+        tap("audition")
+        assert page.locator(".player.relay").count() == 1
+        tap("style", '[data-style="raw"]')
+        assert not page.locator(".player.relay").count()
+        assert page.locator("[data-action=audition]").is_disabled()
+        tap("style", '[data-style="instrument"]')
+        assert page.locator(".player.relay").count() == 1
+        if width == 390:
+            page.wait_for_selector("#singer1.live")
+            assert 2.4 <= page.evaluate("HarmonySound.time()") < 4.8
+    else:
+        assert not page.locator(".player.relay").count()
     tap("next")
     state("invite")
     for choice in [1, 0, 1]:
@@ -170,6 +191,8 @@ def check(browser, width, height, live=False):
             page.wait_for_function("t=>HarmonySound.time()>=t", arg=at)
             ids = page.locator(".performer.live").evaluate_all("els=>els.map(el=>el.id).sort()")
             assert ids == ["singer" + str(i) for i in active], (at, ids)
+            if at == 8.7:
+                assert "第二位 · 复奏旋律" in page.locator(".playing-part").inner_text()
         page.wait_for_selector('.art.sounding', state="detached")
         assert page.evaluate("HarmonySound.time() === 19.2")
         tap("listen")
@@ -265,7 +288,7 @@ if __name__ == "__main__":
         browser = (
             pw.webkit.launch()
             if args.webkit
-            else pw.chromium.launch(channel="chrome", args=["--use-fake-device-for-media-stream"])
+            else pw.chromium.launch(channel="chrome", args=CHROME_ARGS)
         )
         try:
             for size in [(320, 568), (390, 844), (1440, 900)]:

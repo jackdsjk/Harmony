@@ -54,7 +54,7 @@
       hum(0.3, 392, 0.39);
       hum(0.9, 440, 0.3);
     } else if (index === 1) {
-      [0, 0.6].forEach(cup);
+      cup(0);
     } else {
       keys(0.12);
     }
